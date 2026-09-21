@@ -1,0 +1,28 @@
+# 数据集：10500 个 .pt / 379 MB，绝对不入库
+data/
+*.pt
+
+# Python
+__pycache__/
+*.pyc
+*.pyo
+
+# 训练产物
+runs/
+checkpoints/
+results/
+*.pth
+best_model.pt
+events.out.tfevents.*
+
+# 虚拟环境
+.venv/
+venv/
+env/
+
+# 编辑器 / 系统
+.vscode/
+.idea/
+.DS_Store
+Thumbs.db
+~$*.docx

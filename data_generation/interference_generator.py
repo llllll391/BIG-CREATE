@@ -1,0 +1,538 @@
+"""
+7种典型干扰信号的数学建模与生成
+
+干扰类型:
+  0: 多音干扰 (Multi-tone Jamming)
+  1: 窄带干扰 (Narrowband Jamming)
+  2: 宽带干扰 (Wideband/Barrage Jamming)
+  3: 线性扫频干扰 (Linear Chirp Jamming)
+  4: 梳状谱干扰 (Comb Spectrum Jamming)
+  5: 直接转发干扰 (Direct Repeater Jamming)
+  6: 调制转发干扰 (Modulated Repeater Jamming)
+
+每个样本包含:
+  - IQ 基带信号 (含通信信号 + 干扰 + 噪声)
+  - 干扰类型标签
+  - 关键参数: 干扰带宽、中心频率、扫频速率
+"""
+
+import numpy as np
+from scipy import signal as scipy_signal
+from dataclasses import dataclass, field
+from typing import Optional, Dict, Any, Tuple
+
+
+@dataclass
+class InterferenceParams:
+    """干扰参数容器"""
+    # === 通用参数 ===
+    jamming_type: int                    # 0-6, 干扰类型
+    center_freq: float                   # 中心频率偏移 (Hz), 相对基带中心
+    bandwidth: float                     # 干扰带宽 (Hz)
+    sweep_rate: float = 0.0              # 扫频速率 (Hz/s), 仅线性扫频有效
+    jsr_db: float = 10.0                 # 干信比 (dB)
+    snr_db: float = 10.0                 # 信噪比 (dB), 接收端总信号对噪声
+
+    # === 类型特定参数 ===
+    num_tones: int = 3                   # 多音: 音调数量
+    tone_spacing: float = 1e6            # 多音/梳状: 音调间隔 (Hz)
+    comb_teeth: int = 5                  # 梳状谱: 梳齿数量
+    repeater_delay: float = 1e-6         # 转发: 延迟 (s)
+    modulation_mode: str = 'fsk'         # 调制转发: 调制方式 ('fsk','psk','qam')
+    duty_cycle: float = 1.0              # 占空比 (0~1)
+
+
+class InterferenceGenerator:
+    """
+    7种干扰信号的数学建模生成器
+
+    Parameters
+    ----------
+    sample_rate : float
+        采样率 (Hz), 默认 100 MHz
+    signal_length : int
+        信号长度 (采样点数), 默认 4096
+    """
+
+    # 干扰类型名称映射
+    JAMMING_TYPES = {
+        0: '多音干扰 (Multi-tone)',
+        1: '窄带干扰 (Narrowband)',
+        2: '宽带干扰 (Wideband)',
+        3: '线性扫频干扰 (Linear Chirp)',
+        4: '梳状谱干扰 (Comb Spectrum)',
+        5: '直接转发干扰 (Direct Repeater)',
+        6: '调制转发干扰 (Modulated Repeater)',
+    }
+
+    def __init__(self, sample_rate: float = 100e6, signal_length: int = 4096):
+        self.sample_rate = sample_rate
+        self.signal_length = signal_length
+        self.t = np.arange(signal_length) / sample_rate  # 时间轴
+
+    # ==================== 通信信号生成 ====================
+
+    def generate_comm_signal(self, modulation: str = 'ofdm') -> np.ndarray:
+        """
+        生成干净的通信信号 (模拟无人机群通信)
+
+        Parameters
+        ----------
+        modulation : str
+            调制方式: 'ofdm', 'qpsk', 'fsk'
+
+        Returns
+        -------
+        comm_signal : np.ndarray, shape (signal_length,), dtype complex64
+        """
+        if modulation == 'ofdm':
+            return self._gen_ofdm()
+        elif modulation == 'qpsk':
+            return self._gen_qpsk()
+        elif modulation == 'fsk':
+            return self._gen_fsk()
+        else:
+            raise ValueError(f"Unknown modulation: {modulation}")
+
+    def _gen_ofdm(self) -> np.ndarray:
+        """生成 OFDM 通信信号"""
+        n_subcarriers = 64
+        n_symbols = self.signal_length // (n_subcarriers + 16)  # 含 CP
+        n_symbols = max(1, n_symbols)
+
+        signal_parts = []
+        for _ in range(n_symbols):
+            # 随机 QPSK 符号
+            symbols = (np.random.choice([-1, 1], n_subcarriers) +
+                       1j * np.random.choice([-1, 1], n_subcarriers))
+            symbols /= np.sqrt(2)
+
+            # IFFT → 时域
+            ofdm_symbol = np.fft.ifft(symbols, n=n_subcarriers)
+            # 加循环前缀
+            cp = ofdm_symbol[-16:]
+            ofdm_with_cp = np.concatenate([cp, ofdm_symbol])
+            signal_parts.append(ofdm_with_cp)
+
+        signal = np.concatenate(signal_parts)
+        # 截断或填充至目标长度
+        if len(signal) < self.signal_length:
+            signal = np.pad(signal, (0, self.signal_length - len(signal)))
+        else:
+            signal = signal[:self.signal_length]
+        return signal.astype(np.complex64)
+
+    def _gen_qpsk(self) -> np.ndarray:
+        """生成 QPSK 通信信号"""
+        n_symbols = self.signal_length // 8
+        symbols = (np.random.choice([-1, 1], n_symbols) +
+                   1j * np.random.choice([-1, 1], n_symbols)) / np.sqrt(2)
+        # 脉冲成型 (升余弦)
+        samples_per_symbol = self.signal_length // n_symbols
+        signal = np.repeat(symbols, samples_per_symbol)
+        if len(signal) < self.signal_length:
+            signal = np.pad(signal, (0, self.signal_length - len(signal)))
+        else:
+            signal = signal[:self.signal_length]
+        # 简单低通滤波
+        b, a = scipy_signal.butter(4, 0.1, 'low')
+        signal = scipy_signal.lfilter(b, a, signal)
+        return signal.astype(np.complex64)
+
+    def _gen_fsk(self) -> np.ndarray:
+        """生成 FSK 通信信号"""
+        n_symbols = self.signal_length // 32
+        symbols = np.random.choice([-1, 1], n_symbols)
+        freq_dev = 5e6  # 频偏
+        samples_per_symbol = self.signal_length // n_symbols
+
+        phase = np.zeros(self.signal_length, dtype=np.float32)
+        for i in range(n_symbols):
+            start = i * samples_per_symbol
+            end = min((i + 1) * samples_per_symbol, self.signal_length)
+            freq = freq_dev * symbols[i]
+            t_seg = np.arange(end - start) / self.sample_rate
+            phase[start:end] = 2 * np.pi * freq * t_seg
+
+        signal = np.exp(1j * np.cumsum(phase / self.sample_rate))
+        return signal.astype(np.complex64)
+
+    # ==================== 噪声 ====================
+
+    def add_awgn(self, signal: np.ndarray, snr_db: float) -> np.ndarray:
+        """
+        添加加性高斯白噪声
+
+        Parameters
+        ----------
+        signal : complex ndarray
+        snr_db : SNR in dB
+
+        Returns
+        -------
+        noisy_signal : complex ndarray
+        """
+        signal_power = np.mean(np.abs(signal) ** 2)
+        noise_power = signal_power / (10 ** (snr_db / 10))
+        noise = np.sqrt(noise_power / 2) * (
+            np.random.randn(*signal.shape) + 1j * np.random.randn(*signal.shape)
+        )
+        return signal + noise.astype(np.complex64)
+
+    # ==================== 7种干扰信号生成 ====================
+
+    def _scale_to_jsr(self, jamming: np.ndarray, comm_signal: np.ndarray,
+                      jsr_db: float) -> np.ndarray:
+        """按干信比缩放干扰信号功率"""
+        comm_power = np.mean(np.abs(comm_signal) ** 2)
+        if comm_power < 1e-12:
+            comm_power = 1e-12
+        jam_power = np.mean(np.abs(jamming) ** 2)
+        if jam_power < 1e-12:
+            jam_power = 1e-12
+        target_jam_power = comm_power * (10 ** (jsr_db / 10))
+        scale = np.sqrt(target_jam_power / jam_power)
+        return jamming * scale
+
+    def generate_multitone(self, comm_signal: np.ndarray,
+                           params: InterferenceParams) -> np.ndarray:
+        """
+        多音干扰: 在中心频率附近等间隔放置多个正弦波
+
+        j(t) = Σ A * exp(j * (2π * f_k * t + φ_k))
+
+        其中 f_k = f_center + (k - (N-1)/2) * Δf,  k=0,...,N-1
+        """
+        f_center = params.center_freq
+        num_tones = params.num_tones
+        spacing = params.tone_spacing
+
+        jamming = np.zeros(self.signal_length, dtype=np.complex64)
+        for k in range(num_tones):
+            f_k = f_center + (k - (num_tones - 1) / 2) * spacing
+            phase = np.random.uniform(0, 2 * np.pi)
+            jamming += np.exp(1j * (2 * np.pi * f_k * self.t + phase))
+
+        jamming = self._scale_to_jsr(jamming, comm_signal, params.jsr_db)
+        return jamming
+
+    def generate_narrowband(self, comm_signal: np.ndarray,
+                            params: InterferenceParams) -> np.ndarray:
+        """
+        窄带干扰: 带限高斯噪声, 带宽相对较窄
+
+        j(t) = h_BPF(t) * n(t)
+        n(t) ~ CN(0, σ²), 通过带通滤波器后频移到中心频率
+        """
+        f_center = params.center_freq
+        bandwidth = params.bandwidth
+
+        # 生成高斯噪声
+        noise = np.random.randn(self.signal_length) + 1j * np.random.randn(self.signal_length)
+
+        # 设计带通滤波器 (基带等效为低通)
+        nyq = self.sample_rate / 2
+        cutoff = bandwidth / 2 / nyq
+        cutoff = np.clip(cutoff, 0.001, 0.99)
+        b, a = scipy_signal.butter(6, cutoff, 'low')
+        filtered = scipy_signal.lfilter(b, a, noise)
+
+        # 频移到中心频率
+        jamming = filtered * np.exp(1j * 2 * np.pi * f_center * self.t)
+        jamming = self._scale_to_jsr(jamming, comm_signal, params.jsr_db)
+        return jamming
+
+    def generate_wideband(self, comm_signal: np.ndarray,
+                          params: InterferenceParams) -> np.ndarray:
+        """
+        宽带/阻塞干扰: 宽带高斯噪声覆盖很大频段
+
+        j(t) = n_wideband(t), 带宽通常占采样率的大部分
+        """
+        bandwidth = params.bandwidth
+
+        # 宽带高斯噪声
+        noise = np.random.randn(self.signal_length) + 1j * np.random.randn(self.signal_length)
+
+        # 宽带低通滤波
+        nyq = self.sample_rate / 2
+        cutoff = bandwidth / 2 / nyq
+        cutoff = np.clip(cutoff, 0.001, 0.99)
+        b, a = scipy_signal.butter(4, cutoff, 'low')
+        jamming = scipy_signal.lfilter(b, a, noise)
+
+        # 频移到中心频率
+        if params.center_freq != 0:
+            jamming = jamming * np.exp(1j * 2 * np.pi * params.center_freq * self.t)
+
+        jamming = self._scale_to_jsr(jamming, comm_signal, params.jsr_db)
+        return jamming
+
+    def generate_chirp(self, comm_signal: np.ndarray,
+                       params: InterferenceParams) -> np.ndarray:
+        """
+        线性扫频干扰 (Chirp):
+
+        j(t) = A * exp(j * 2π * (f_start * t + 0.5 * k * t²))
+
+        其中 k = sweep_rate (Hz/s), 瞬时频率 f(t) = f_start + k*t
+        """
+        f_start = params.center_freq - params.bandwidth / 2
+        sweep_rate = params.sweep_rate  # Hz/s
+
+        # 瞬时相位: φ(t) = ∫ 2π * f(t) dt = 2π * (f_start * t + 0.5 * k * t²)
+        instantaneous_phase = 2 * np.pi * (f_start * self.t + 0.5 * sweep_rate * self.t ** 2)
+        jamming = np.exp(1j * instantaneous_phase.astype(np.float32))
+
+        # 应用占空比
+        if params.duty_cycle < 1.0:
+            mask = self._duty_cycle_mask(params.duty_cycle)
+            jamming = jamming * mask
+
+        jamming = self._scale_to_jsr(jamming, comm_signal, params.jsr_db)
+        return jamming
+
+    def generate_comb(self, comm_signal: np.ndarray,
+                      params: InterferenceParams) -> np.ndarray:
+        """
+        梳状谱干扰: 等间隔排列的多个窄带音调
+
+        j(t) = Σ A * exp(j * (2π * (f_c + k * Δf) * t))
+
+        类似多音但间隔均匀, 覆盖更宽频率范围
+        """
+        f_center = params.center_freq
+        num_teeth = params.comb_teeth
+        spacing = params.tone_spacing
+
+        jamming = np.zeros(self.signal_length, dtype=np.complex64)
+        for k in range(num_teeth):
+            f_k = f_center + (k - (num_teeth - 1) / 2) * spacing
+            jamming += np.exp(1j * (2 * np.pi * f_k * self.t))
+
+        jamming = self._scale_to_jsr(jamming, comm_signal, params.jsr_db)
+        return jamming
+
+    def generate_direct_repeater(self, comm_signal: np.ndarray,
+                                 params: InterferenceParams) -> np.ndarray:
+        """
+        直接转发干扰: 接收通信信号后延迟转发
+
+        j(t) = A * s(t - τ)
+
+        实际场景中可能混入轻微失真
+        """
+        delay_samples = int(params.repeater_delay * self.sample_rate)
+        delay_samples = max(1, min(delay_samples, self.signal_length - 1))
+
+        # 延迟转发
+        jamming = np.zeros(self.signal_length, dtype=np.complex64)
+        jamming[delay_samples:] = comm_signal[:-delay_samples]
+
+        # 加轻微相位噪声模拟实际转发失真
+        phase_noise = np.random.randn(self.signal_length) * 0.05
+        jamming = jamming * np.exp(1j * phase_noise)
+
+        # 频移到指定中心频率 (转发器频率偏移)
+        if params.center_freq != 0:
+            jamming = jamming * np.exp(1j * 2 * np.pi * params.center_freq * self.t)
+
+        jamming = self._scale_to_jsr(jamming, comm_signal, params.jsr_db)
+        return jamming
+
+    def generate_modulated_repeater(self, comm_signal: np.ndarray,
+                                    params: InterferenceParams) -> np.ndarray:
+        """
+        调制转发干扰: 接收通信信号后施加额外调制再转发
+
+        j(t) = A * s(t - τ) * m(t)
+
+        其中 m(t) 为调制函数 (FSK/PSK/QAM)
+        """
+        delay_samples = int(params.repeater_delay * self.sample_rate)
+        delay_samples = max(1, min(delay_samples, self.signal_length - 1))
+
+        # 延迟转发
+        jamming = np.zeros(self.signal_length, dtype=np.complex64)
+        jamming[delay_samples:] = comm_signal[:-delay_samples]
+
+        # 施加额外调制
+        mod_signal = self._gen_modulation_waveform(params.modulation_mode)
+        jamming = jamming * mod_signal
+
+        if params.center_freq != 0:
+            jamming = jamming * np.exp(1j * 2 * np.pi * params.center_freq * self.t)
+
+        jamming = self._scale_to_jsr(jamming, comm_signal, params.jsr_db)
+        return jamming
+
+    def _gen_modulation_waveform(self, mode: str) -> np.ndarray:
+        """生成调制波形 (用于调制转发)"""
+        if mode == 'fsk':
+            # FSK 调制: 随机切换频率
+            n_chips = 8
+            chip_len = self.signal_length // n_chips
+            freq = 1e6
+            waveform = np.zeros(self.signal_length, dtype=np.complex64)
+            for i in range(n_chips):
+                start = i * chip_len
+                end = min((i + 1) * chip_len, self.signal_length)
+                sign = np.random.choice([-1, 1])
+                t_seg = np.arange(end - start) / self.sample_rate
+                waveform[start:end] = np.exp(1j * 2 * np.pi * freq * sign * t_seg)
+        elif mode == 'psk':
+            # BPSK 调制
+            n_chips = 16
+            chip_len = self.signal_length // n_chips
+            waveform = np.ones(self.signal_length, dtype=np.complex64)
+            for i in range(n_chips):
+                start = i * chip_len
+                end = min((i + 1) * chip_len, self.signal_length)
+                waveform[start:end] = np.random.choice([-1, 1])
+        elif mode == 'qam':
+            # 随机相位调制
+            n_chips = 8
+            chip_len = self.signal_length // n_chips
+            waveform = np.ones(self.signal_length, dtype=np.complex64)
+            for i in range(n_chips):
+                start = i * chip_len
+                end = min((i + 1) * chip_len, self.signal_length)
+                waveform[start:end] = np.exp(1j * np.random.uniform(0, 2 * np.pi))
+        else:
+            waveform = np.ones(self.signal_length, dtype=np.complex64)
+        return waveform
+
+    def _duty_cycle_mask(self, duty_cycle: float) -> np.ndarray:
+        """生成占空比掩码: 周期性开关"""
+        mask = np.zeros(self.signal_length, dtype=np.float32)
+        period_samples = max(2, self.signal_length // 10)  # 10个周期
+        on_samples = int(period_samples * duty_cycle)
+        for start in range(0, self.signal_length, period_samples):
+            end = min(start + on_samples, self.signal_length)
+            mask[start:end] = 1.0
+        return mask
+
+    # ==================== 统一生成接口 ====================
+
+    def generate_jamming(self, params: InterferenceParams,
+                         comm_signal: Optional[np.ndarray] = None) -> np.ndarray:
+        """
+        根据参数生成干扰信号
+
+        Parameters
+        ----------
+        params : InterferenceParams
+        comm_signal : np.ndarray or None
+            通信信号, 若为 None 则自动生成 OFDM 信号
+
+        Returns
+        -------
+        jamming : np.ndarray, shape (signal_length,), dtype complex64
+        """
+        if comm_signal is None:
+            comm_signal = self.generate_comm_signal()
+
+        generators = {
+            0: self.generate_multitone,
+            1: self.generate_narrowband,
+            2: self.generate_wideband,
+            3: self.generate_chirp,
+            4: self.generate_comb,
+            5: self.generate_direct_repeater,
+            6: self.generate_modulated_repeater,
+        }
+
+        if params.jamming_type not in generators:
+            raise ValueError(f"Unknown jamming type: {params.jamming_type}")
+
+        return generators[params.jamming_type](comm_signal, params)
+
+    def generate_sample(self, params: InterferenceParams,
+                        comm_signal: Optional[np.ndarray] = None) -> Dict[str, Any]:
+        """
+        生成一个完整样本: 通信信号 + 干扰 + 噪声
+
+        Returns
+        -------
+        sample : dict with keys:
+            'x_iq': 含干扰+噪声的 IQ 信号, shape (2, signal_length)
+            'x_iq_clean': 干净通信信号, shape (2, signal_length)
+            'interference_type': int
+            'bandwidth': float
+            'center_freq': float
+            'sweep_rate': float
+            'jsr_db': float
+            'snr_db': float
+        """
+        if comm_signal is None:
+            comm_signal = self.generate_comm_signal()
+
+        # 生成干扰
+        jamming = self.generate_jamming(params, comm_signal)
+
+        # 叠加: 通信信号 + 干扰
+        combined = comm_signal + jamming
+
+        # 添加噪声
+        combined_noisy = self.add_awgn(combined, params.snr_db)
+
+        # 转为 2 通道实数 IQ
+        x_iq = np.stack([combined_noisy.real, combined_noisy.imag], axis=0).astype(np.float32)
+        x_iq_clean = np.stack([comm_signal.real, comm_signal.imag], axis=0).astype(np.float32)
+
+        return {
+            'x_iq': x_iq,
+            'x_iq_clean': x_iq_clean,
+            'interference_type': params.jamming_type,
+            'bandwidth': np.float32(params.bandwidth),
+            'center_freq': np.float32(params.center_freq),
+            'sweep_rate': np.float32(params.sweep_rate),
+            'jsr_db': np.float32(params.jsr_db),
+            'snr_db': np.float32(params.snr_db),
+        }
+
+    def random_params(self, jamming_type: Optional[int] = None,
+                      snr_range: Tuple[float, float] = (-10, 30),
+                      jsr_range: Tuple[float, float] = (-10, 20),
+                      bw_range: Tuple[float, float] = (0.5e6, 20e6),
+                      cf_range: Tuple[float, float] = (-40e6, 40e6),
+                      sr_range: Tuple[float, float] = (1e6, 100e6)) -> InterferenceParams:
+        """
+        随机生成干扰参数
+
+        Parameters
+        ----------
+        jamming_type : int or None
+            若为 None 则随机选择一种干扰类型
+        snr_range, jsr_range, bw_range, cf_range, sr_range:
+            各参数的取值范围
+
+        Returns
+        -------
+        InterferenceParams
+        """
+        if jamming_type is None:
+            jamming_type = np.random.randint(0, 7)
+
+        params = InterferenceParams(
+            jamming_type=jamming_type,
+            center_freq=np.random.uniform(*cf_range),
+            bandwidth=np.random.uniform(*bw_range),
+            sweep_rate=0.0,
+            jsr_db=np.random.uniform(*jsr_range),
+            snr_db=np.random.uniform(*snr_range),
+            num_tones=np.random.randint(2, 8),
+            tone_spacing=np.random.uniform(0.5e6, 5e6),
+            comb_teeth=np.random.randint(3, 10),
+            repeater_delay=np.random.uniform(0.5e-6, 10e-6),
+            modulation_mode=np.random.choice(['fsk', 'psk', 'qam']),
+            duty_cycle=np.random.uniform(0.5, 1.0),
+        )
+
+        # 线性扫频的扫频速率
+        if jamming_type == 3:
+            params.sweep_rate = np.random.uniform(*sr_range)
+        else:
+            params.sweep_rate = 0.0  # 非扫频类型设为 0
+
+        return params
