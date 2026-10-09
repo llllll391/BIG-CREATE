@@ -16,7 +16,8 @@
    - 3f7a177《新增频谱图预计算与缓存训练管线》
 
 2. 队友在 AutoDL 服务器（北京A区 203机，RTX 2080 Ti）上又写了一版 v2 训练
-   脚本 train_autodl.py，并完成了首次训练。
+   脚本（原文件名 train_autodl新.py，现规范为 train_v2.py），并完成了首次训练。
+   该脚本已同步进 GitHub（提交 512b634）。
 
 3. 我（刘鹏晖）在服务器上验证了数据语义、跑了首次 v2 训练，拿到了结果。
 
@@ -43,7 +44,8 @@
 【训练管线】（已完成）
 - precompute_spectrograms.py：一次性算好 STFT，存 specs.pt（10500,2,256,61，
   约 1.3 GB），训练从"3 小时/30ep"降到"几分钟"。
-- train_cached.py（仓库版，v1 架构）+ train_autodl.py（服务器版，v2 架构）。
+- train_cached.py（仓库版，v1 架构）+ train_v2.py（v2 架构，已入库）。
+- train_autodl_v1.py：早期 v1 自包含脚本，仅作留档，不再使用。
 
 ------------------------------------------------------------
 三、首次 v2 训练结果（2026-10-09，2080 Ti，147 秒）
@@ -73,12 +75,12 @@
 四、存在的问题（按优先级）
 ------------------------------------------------------------
 
-P0 服务器上的成果未同步到 GitHub
-   - train_autodl.py（v2 脚本）、best_model_small_v2.pt、specs.pt 只在
+P1 服务器上的模型权重未同步（v2 脚本本身已入库，此条降级）
+   - best_model_small_v2.pt（20 MB）、v2_backup.pt、specs.pt（1.3 GB）仍只在
      服务器 /root 上。实例连续关机 15 天会被释放、数据清空且不可恢复。
-   - 仓库里不存在 models/se_cnn_v2.py。
-   - 处理：已下载备份到本地；请写 v2 的队友把它整理成
-     models/se_cnn_v2.py + 训练脚本后提交入库。
+   - v2 脚本已改名 train_v2.py 并提交入库（512b634），代码层面不再有丢失风险。
+   - 处理：best_model_small_v2.pt 下载到本地 data/（已被 .gitignore 忽略）；
+     仓库里仍缺 models/se_cnn_v2.py，建议队友把模型定义从脚本里拆出来。
 
 P1 train_cached.py 不保存 checkpoint（跑完模型就没了），下游拿不到权重。
 
@@ -125,7 +127,7 @@ P2 缺 latency 实测代码（报告承诺 <10 ms，定级报告 <1.2 ms，口�
 
 | 文件                    | 大小   | 说明                                |
 |-------------------------|--------|-------------------------------------|
-| train_autodl.py         | 17 KB  | v2 训练脚本（不在 GitHub，唯一副本）|
+| train_autodl.py         | 17 KB  | v2 训练脚本（已同步到 GitHub，改名 train_v2.py）|
 | best_model_small_v2.pt  | 20 MB  | 10-09 新训练的 v2 模型              |
 | v2_backup.pt            | 20 MB  | 队友最初的 v2 模型                  |
 | specs.pt                | 1.3 GB | 预计算频谱缓存                      |
@@ -141,11 +143,11 @@ P2 缺 latency 实测代码（报告承诺 <10 ms，定级报告 <1.2 ms，口�
 
 # 服务器上（AutoDL，2080 Ti 或更强）
 cd /root
-python train_autodl.py --model small --epochs 30
+python train_v2.py --model small --epochs 20 --seed 42
 
 # 本地（需要先有 data/ 和 specs.pt）
-python train_cached.py --model small --epochs 30
+python train_cached.py --model small --epochs 20
 
 # 换模型 / 换 epoch / 换 seed
-python train_autodl.py --model medium --epochs 20
-python train_autodl.py --model small --epochs 20 --seed 123
+python train_v2.py --model tiny --epochs 20 --resume ""   # 换档位必须清空 resume
+python train_v2.py --model small --epochs 20 --seed 123
