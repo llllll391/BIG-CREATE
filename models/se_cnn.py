@@ -12,6 +12,7 @@ SE-CNN: Squeeze-and-Excitation CNN 多任务模型
 参考: PDF 中描述的 SE-CNN + 双头 MTL 架构
 """
 
+import numpy as np
 import torch
 import torch.nn as nn
 
@@ -101,6 +102,8 @@ class SECNN(nn.Module):
         base_channels: int = 32,
         dropout_rate: float = 0.5,
         se_reduction: int = 16,
+        n_fft: int = 256,
+        sample_rate: float = 100e6,
     ):
         super().__init__()
 
@@ -140,15 +143,23 @@ class SECNN(nn.Module):
         )
 
         # === 回归头 (参数估计) ===
-        self.regressor = nn.Sequential(
+        # 带宽 / 扫频速率: 走全局池化特征 (展布/斜率信息在池化后仍部分保留)
+        self.regressor_bw_sr = nn.Sequential(
             nn.Linear(self.feature_dim, 256),
             nn.ReLU(inplace=True),
             nn.Dropout(dropout_rate),
             nn.Linear(256, 128),
             nn.ReLU(inplace=True),
             nn.Dropout(dropout_rate),
-            nn.Linear(128, num_regression),
+            nn.Linear(128, 2),
         )
+
+        # 中心频率: 走频率轴注意力 (soft-argmax)。
+        # 全局平均池化会把频率轴位置信息抹平, 导致中心频率(位置量)学不到;
+        # 这里改为对频率轴做注意力加权, 直接估计"能量中心所在的频率"。
+        self.freq_conv = nn.Conv2d(ch5, 1, kernel_size=1)
+        self.center_affine = nn.Linear(1, 1)   # 归一化位置 -> z-score 空间的缩放平移
+        self.register_buffer('freq_coords', self._build_freq_coords(n_fft, sample_rate))
 
         self._initialize_weights()
 
@@ -181,21 +192,51 @@ class SECNN(nn.Module):
         x = self.block4(x)
         x = self.pool4(x)
 
-        x = self.block5(x)
+        feat_map = self.block5(x)   # (B, C, F', T')
 
-        # Global pooling
-        x = self.global_pool(x)
-        features = torch.flatten(x, 1)
+        # 分类头: 全局池化 (分类需要平移不变性)
+        cls_feat = self.global_pool(feat_map).flatten(1)   # (B, C)
+        class_logits = self.classifier(cls_feat)
 
-        # Dual heads
-        class_logits = self.classifier(features)
-        reg_params = self.regressor(features)
+        # 回归头: 中心频率走频率轴注意力, 带宽/扫频速率走全局池化特征
+        # (a) 中心频率 = 频率轴注意力 soft-argmax (直接估计能量中心所在频率)
+        attn = self.freq_conv(feat_map)                    # (B, 1, F', T')
+        attn = attn.mean(dim=3)                            # (B, 1, F') 时间轴平均
+        attn = attn.softmax(dim=2)                         # (B, 1, F')
+        center_norm = (attn * self.freq_coords.view(1, 1, -1)).sum(dim=2)  # (B, 1)
+        center_z = self.center_affine(center_norm)         # (B, 1) -> z-score 空间
+
+        # (b) 带宽 + 扫频速率
+        bw_sr = self.regressor_bw_sr(cls_feat)             # (B, 2)
+
+        # 拼接顺序保持 [带宽, 中心频率, 扫频速率], 与训练代码一致
+        reg_params = torch.cat([bw_sr[:, 0:1], center_z, bw_sr[:, 1:2]], dim=1)  # (B, 3)
 
         return {
             'class_logits': class_logits,
             'reg_params': reg_params,
-            'features': features,
+            'features': cls_feat,
         }
+
+    @staticmethod
+    def _build_freq_coords(n_fft: int, sample_rate: float, n_pools: int = 4) -> torch.Tensor:
+        """
+        构建频率轴的物理坐标 (归一化到 [-1, 1]), 供中心频率的 soft-argmax 使用。
+
+        STFT 输出 (onesided=False) 的频率轴按 fftfreq 顺序排列:
+            [0, +fs/N, ..., +fs/2 - fs/N, -fs/2, ..., -fs/N]
+        即前半段是正频率、后半段是负频率(绕回)。经过 n_pools 次 MaxPool2d(2)
+        后, 每个输出频点对应原始 group=2^n_pools 个频点的平均。
+        """
+        fs = sample_rate
+        freqs = np.empty(n_fft, dtype=np.float64)
+        freqs[:n_fft // 2] = np.arange(n_fft // 2) * fs / n_fft
+        freqs[n_fft // 2:] = (np.arange(n_fft // 2, n_fft) - n_fft) * fs / n_fft
+
+        group = 2 ** n_pools
+        usable = n_fft // group * group
+        pooled = freqs[:usable].reshape(-1, group).mean(axis=1)
+        return torch.tensor(pooled / (fs / 2), dtype=torch.float32)
 
     def _initialize_weights(self):
         for m in self.modules():

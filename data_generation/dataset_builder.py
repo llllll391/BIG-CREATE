@@ -57,6 +57,7 @@ def build_dataset(
     os.makedirs(output_dir, exist_ok=True)
 
     gen = InterferenceGenerator(sample_rate=sample_rate, signal_length=signal_length)
+    comm_bw = gen.comm_bandwidth  # 通信信号占用带宽 (Hz)
 
     jamming_types = InterferenceGenerator.JAMMING_TYPES
     total_samples = samples_per_type * len(jamming_types)
@@ -103,16 +104,15 @@ def build_dataset(
             'comb_teeth_range': (3, 10),
             'tone_spacing_range': (1e6, 8e6),
         },
-        5: {  # 直接转发
-            'cf_range': (-20e6, 20e6),
-            'bw_range': (0.5e6, 10e6),
+        5: {  # 直接转发 (同频透明转发)
+            'cf_range': (0.0, 0.0),          # 同频: 不搬频, 中心频率 = 0
+            'bw_range': (comm_bw, comm_bw),  # 干扰带宽 = 通信信号带宽
             'delay_range': (0.5e-6, 10e-6),
         },
-        6: {  # 调制转发
-            'cf_range': (-20e6, 20e6),
-            'bw_range': (0.5e6, 10e6),
+        6: {  # 调制转发 (搬频转发)
+            'cf_range': (15e6, 40e6),        # 搬频量幅值, 符号在循环里随机
+            'bw_range': (comm_bw, comm_bw),
             'delay_range': (0.5e-6, 10e-6),
-            'modes': ['fsk', 'psk', 'qam'],
         },
     }
 
@@ -147,10 +147,12 @@ def build_dataset(
             elif j_type == 4:  # 梳状谱
                 params.comb_teeth = np.random.randint(*cfg['comb_teeth_range'])
                 params.tone_spacing = np.random.uniform(*cfg['tone_spacing_range'])
-            elif j_type in (5, 6):  # 转发类
+            elif j_type == 5:  # 直接转发 (同频)
                 params.repeater_delay = np.random.uniform(*cfg['delay_range'])
-                if j_type == 6:
-                    params.modulation_mode = np.random.choice(cfg['modes'])
+            elif j_type == 6:  # 调制转发 (搬频)
+                # 搬频符号随机 (搬移量的正负), 幅值已在 cf_range 里随机
+                params.center_freq *= np.random.choice([-1, 1])
+                params.repeater_delay = np.random.uniform(*cfg['delay_range'])
 
             # 生成样本
             sample = gen.generate_sample(params)

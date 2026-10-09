@@ -38,7 +38,6 @@ class InterferenceParams:
     tone_spacing: float = 1e6            # 多音/梳状: 音调间隔 (Hz)
     comb_teeth: int = 5                  # 梳状谱: 梳齿数量
     repeater_delay: float = 1e-6         # 转发: 延迟 (s)
-    modulation_mode: str = 'fsk'         # 调制转发: 调制方式 ('fsk','psk','qam')
     duty_cycle: float = 1.0              # 占空比 (0~1)
 
 
@@ -65,10 +64,22 @@ class InterferenceGenerator:
         6: '调制转发干扰 (Modulated Repeater)',
     }
 
+    # === 通信信号 (OFDM) 设计参数 ===
+    # 通信信号只占用基带中心附近的部分带宽 (~10 MHz), 而不是铺满整个奈奎斯特频带。
+    # 这样转发式干扰的"频率搬移"才能在频谱上可见, 与通信信号本身区分开。
+    OFDM_NFFT = 512            # IFFT 点数 (子载波间隔 = fs/NFFT ≈ 195 kHz)
+    OFDM_N_ACTIVE = 52         # 有效子载波数 (类似 802.11a/g), 占用带宽 ≈ 10.2 MHz
+    OFDM_CP_LEN = 128          # 循环前缀长度 (NFFT/4)
+
     def __init__(self, sample_rate: float = 100e6, signal_length: int = 4096):
         self.sample_rate = sample_rate
         self.signal_length = signal_length
         self.t = np.arange(signal_length) / sample_rate  # 时间轴
+
+    @property
+    def comm_bandwidth(self) -> float:
+        """通信信号占用带宽 (Hz)"""
+        return self.OFDM_N_ACTIVE * self.sample_rate / self.OFDM_NFFT
 
     # ==================== 通信信号生成 ====================
 
@@ -95,24 +106,46 @@ class InterferenceGenerator:
             raise ValueError(f"Unknown modulation: {modulation}")
 
     def _gen_ofdm(self) -> np.ndarray:
-        """生成 OFDM 通信信号"""
-        n_subcarriers = 64
-        n_symbols = self.signal_length // (n_subcarriers + 16)  # 含 CP
-        n_symbols = max(1, n_symbols)
+        """生成 OFDM 通信信号 (部分带宽, 约 10 MHz)
+
+        采用类似 802.11 的子载波配置: 512 点 IFFT, 52 个有效子载波对称分布在
+        DC 两侧 (排除 DC 与两侧保护带), 子载波间隔 = fs/512 ≈ 195 kHz,
+        占用带宽 ≈ 52 * 195 kHz ≈ 10.2 MHz。
+
+        通信信号只占部分带宽 (而非铺满 ±50 MHz), 这样转发式干扰的
+        频率搬移才能在频谱上可见, 与通信信号本身区分开。
+        """
+        n_fft = self.OFDM_NFFT
+        n_active = self.OFDM_N_ACTIVE
+        cp_len = self.OFDM_CP_LEN
+
+        # 有效子载波索引: DC 两侧各 n_active/2 个 (排除 DC 与两侧保护带)
+        active_idx = (np.concatenate([
+            np.arange(-n_active // 2, 0),        # -26 ... -1
+            np.arange(1, n_active // 2 + 1),     # 1 ... 26
+        ])) % n_fft                                # 映射到 0..n_fft-1
+
+        sym_len = n_fft + cp_len
+        n_symbols = max(1, self.signal_length // sym_len)
 
         signal_parts = []
         for _ in range(n_symbols):
-            # 随机 QPSK 符号
-            symbols = (np.random.choice([-1, 1], n_subcarriers) +
-                       1j * np.random.choice([-1, 1], n_subcarriers))
-            symbols /= np.sqrt(2)
+            # 随机 QPSK 符号, 放在有效子载波上 (|symbol| = 1)
+            symbols = (np.random.choice([-1, 1], n_active) +
+                       1j * np.random.choice([-1, 1], n_active)) / np.sqrt(2)
 
-            # IFFT → 时域
-            ofdm_symbol = np.fft.ifft(symbols, n=n_subcarriers)
+            # 构造频域, IFFT → 时域
+            X = np.zeros(n_fft, dtype=np.complex128)
+            X[active_idx] = symbols
+            ofdm_symbol = np.fft.ifft(X)
+
+            # 归一化到单位 RMS 功率 (使 JSR/SNR 语义与其它干扰类型一致)
+            rms = np.sqrt(np.mean(np.abs(ofdm_symbol) ** 2))
+            ofdm_symbol = ofdm_symbol / rms
+
             # 加循环前缀
-            cp = ofdm_symbol[-16:]
-            ofdm_with_cp = np.concatenate([cp, ofdm_symbol])
-            signal_parts.append(ofdm_with_cp)
+            cp = ofdm_symbol[-cp_len:]
+            signal_parts.append(np.concatenate([cp, ofdm_symbol]))
 
         signal = np.concatenate(signal_parts)
         # 截断或填充至目标长度
@@ -197,19 +230,22 @@ class InterferenceGenerator:
     def generate_multitone(self, comm_signal: np.ndarray,
                            params: InterferenceParams) -> np.ndarray:
         """
-        多音干扰: 在中心频率附近等间隔放置多个正弦波
+        多音干扰: 在干扰带宽内随机放置多个正弦波 (频点不规律)
 
         j(t) = Σ A * exp(j * (2π * f_k * t + φ_k))
 
-        其中 f_k = f_center + (k - (N-1)/2) * Δf,  k=0,...,N-1
+        其中 f_k 在 [f_center - BW/2, f_center + BW/2] 内随机均匀分布。
+        与梳状谱干扰的区别: 梳状谱是"等间隔规则梳齿", 多音是"频点任意",
+        频谱上的规则性/不规则性是二者最本质的可区分特征。
         """
         f_center = params.center_freq
         num_tones = params.num_tones
-        spacing = params.tone_spacing
+        bandwidth = params.bandwidth
 
         jamming = np.zeros(self.signal_length, dtype=np.complex64)
-        for k in range(num_tones):
-            f_k = f_center + (k - (num_tones - 1) / 2) * spacing
+        for _ in range(num_tones):
+            # 频点在干扰带宽内随机分布 (不要求等间隔)
+            f_k = f_center + np.random.uniform(-bandwidth / 2, bandwidth / 2)
             phase = np.random.uniform(0, 2 * np.pi)
             jamming += np.exp(1j * (2 * np.pi * f_k * self.t + phase))
 
@@ -316,26 +352,24 @@ class InterferenceGenerator:
     def generate_direct_repeater(self, comm_signal: np.ndarray,
                                  params: InterferenceParams) -> np.ndarray:
         """
-        直接转发干扰: 接收通信信号后延迟转发
+        直接转发干扰 (同频透明转发): 接收通信信号后延迟转发, 不做频率搬移
 
         j(t) = A * s(t - τ)
 
-        实际场景中可能混入轻微失真
+        直接转发 = 同频透明转发: 干扰信号与通信信号在同一频段 (基带中心附近),
+        频谱上表现为"通信信号 + 自身延迟回波" (同频重叠, 有相干波纹)。
+        与"调制转发"(把副本搬移到 center_freq) 的区别在于: 这里不做频率搬移。
         """
         delay_samples = int(params.repeater_delay * self.sample_rate)
         delay_samples = max(1, min(delay_samples, self.signal_length - 1))
 
-        # 延迟转发
+        # 延迟转发 (同频, 不搬频)
         jamming = np.zeros(self.signal_length, dtype=np.complex64)
         jamming[delay_samples:] = comm_signal[:-delay_samples]
 
-        # 加轻微相位噪声模拟实际转发失真
+        # 加轻微相位噪声模拟实际转发失真 (不影响幅度谱)
         phase_noise = np.random.randn(self.signal_length) * 0.05
         jamming = jamming * np.exp(1j * phase_noise)
-
-        # 频移到指定中心频率 (转发器频率偏移)
-        if params.center_freq != 0:
-            jamming = jamming * np.exp(1j * 2 * np.pi * params.center_freq * self.t)
 
         jamming = self._scale_to_jsr(jamming, comm_signal, params.jsr_db)
         return jamming
@@ -343,11 +377,13 @@ class InterferenceGenerator:
     def generate_modulated_repeater(self, comm_signal: np.ndarray,
                                     params: InterferenceParams) -> np.ndarray:
         """
-        调制转发干扰: 接收通信信号后施加额外调制再转发
+        调制转发干扰 (搬频转发): 接收通信信号后搬移到新频率转发
 
-        j(t) = A * s(t - τ) * m(t)
+        j(t) = A * s(t - τ) * exp(j * 2π * f_c * t)
 
-        其中 m(t) 为调制函数 (FSK/PSK/QAM)
+        调制转发 = 搬频转发: 把截获的通信信号副本搬移到 center_freq,
+        与通信信号本身在频谱上分开 (形成两个分开的频带块)。
+        这是转发式干扰里与"直接转发(同频)"最本质的区别。
         """
         delay_samples = int(params.repeater_delay * self.sample_rate)
         delay_samples = max(1, min(delay_samples, self.signal_length - 1))
@@ -356,51 +392,11 @@ class InterferenceGenerator:
         jamming = np.zeros(self.signal_length, dtype=np.complex64)
         jamming[delay_samples:] = comm_signal[:-delay_samples]
 
-        # 施加额外调制
-        mod_signal = self._gen_modulation_waveform(params.modulation_mode)
-        jamming = jamming * mod_signal
-
-        if params.center_freq != 0:
-            jamming = jamming * np.exp(1j * 2 * np.pi * params.center_freq * self.t)
+        # 搬频转发: 把副本搬移到 center_freq
+        jamming = jamming * np.exp(1j * 2 * np.pi * params.center_freq * self.t)
 
         jamming = self._scale_to_jsr(jamming, comm_signal, params.jsr_db)
         return jamming
-
-    def _gen_modulation_waveform(self, mode: str) -> np.ndarray:
-        """生成调制波形 (用于调制转发)"""
-        if mode == 'fsk':
-            # FSK 调制: 随机切换频率
-            n_chips = 8
-            chip_len = self.signal_length // n_chips
-            freq = 1e6
-            waveform = np.zeros(self.signal_length, dtype=np.complex64)
-            for i in range(n_chips):
-                start = i * chip_len
-                end = min((i + 1) * chip_len, self.signal_length)
-                sign = np.random.choice([-1, 1])
-                t_seg = np.arange(end - start) / self.sample_rate
-                waveform[start:end] = np.exp(1j * 2 * np.pi * freq * sign * t_seg)
-        elif mode == 'psk':
-            # BPSK 调制
-            n_chips = 16
-            chip_len = self.signal_length // n_chips
-            waveform = np.ones(self.signal_length, dtype=np.complex64)
-            for i in range(n_chips):
-                start = i * chip_len
-                end = min((i + 1) * chip_len, self.signal_length)
-                waveform[start:end] = np.random.choice([-1, 1])
-        elif mode == 'qam':
-            # 随机相位调制
-            n_chips = 8
-            chip_len = self.signal_length // n_chips
-            waveform = np.ones(self.signal_length, dtype=np.complex64)
-            for i in range(n_chips):
-                start = i * chip_len
-                end = min((i + 1) * chip_len, self.signal_length)
-                waveform[start:end] = np.exp(1j * np.random.uniform(0, 2 * np.pi))
-        else:
-            waveform = np.ones(self.signal_length, dtype=np.complex64)
-        return waveform
 
     def _duty_cycle_mask(self, duty_cycle: float) -> np.ndarray:
         """生成占空比掩码: 周期性开关"""
@@ -525,7 +521,6 @@ class InterferenceGenerator:
             tone_spacing=np.random.uniform(0.5e6, 5e6),
             comb_teeth=np.random.randint(3, 10),
             repeater_delay=np.random.uniform(0.5e-6, 10e-6),
-            modulation_mode=np.random.choice(['fsk', 'psk', 'qam']),
             duty_cycle=np.random.uniform(0.5, 1.0),
         )
 
@@ -534,5 +529,13 @@ class InterferenceGenerator:
             params.sweep_rate = np.random.uniform(*sr_range)
         else:
             params.sweep_rate = 0.0  # 非扫频类型设为 0
+
+        # 转发类: 同频(直接)/搬频(调制) 的中心频率与带宽
+        if jamming_type == 5:  # 直接转发 (同频)
+            params.center_freq = 0.0
+            params.bandwidth = self.comm_bandwidth
+        elif jamming_type == 6:  # 调制转发 (搬频)
+            params.center_freq = np.random.choice([-1, 1]) * np.random.uniform(15e6, 40e6)
+            params.bandwidth = self.comm_bandwidth
 
         return params

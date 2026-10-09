@@ -51,16 +51,15 @@ def demo_all_types(output_dir: str = 'demo_output'):
             jamming_type=4, center_freq=0, bandwidth=30e6,
             comb_teeth=7, tone_spacing=5e6, jsr_db=10, snr_db=15,
         ),
-        # type 5: 直接转发干扰
+        # type 5: 直接转发干扰 (同频透明转发)
         InterferenceParams(
-            jamming_type=5, center_freq=5e6, bandwidth=5e6,
+            jamming_type=5, center_freq=0, bandwidth=10.16e6,
             repeater_delay=2e-6, jsr_db=10, snr_db=15,
         ),
-        # type 6: 调制转发干扰
+        # type 6: 调制转发干扰 (搬频转发)
         InterferenceParams(
-            jamming_type=6, center_freq=-5e6, bandwidth=5e6,
-            repeater_delay=3e-6, modulation_mode='fsk',
-            jsr_db=10, snr_db=15,
+            jamming_type=6, center_freq=20e6, bandwidth=10.16e6,
+            repeater_delay=3e-6, jsr_db=10, snr_db=15,
         ),
     ]
 
