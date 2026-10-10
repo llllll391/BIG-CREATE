@@ -1,0 +1,124 @@
+"""
+真闭环演示 (目标②): 模型识别干扰 → 自动陷波 → 输出干净信号
+
+与 demo.py 的区别:
+  - demo.py 用"真实参数"(上帝视角) 陷波, 只证明陷波器本身有效;
+  - 本脚本接入目标①训练的模型 (v2, 中心频率频点分类版), 由模型自动
+    识别干扰类型并回归出中心频率/带宽, 再用回归结果去陷波 —— 这才是
+    "识别 → 对抗"闭环。
+
+依赖:
+  - best_model_small_v2.pt (train_autodl.py v2 训练的权重, 放在项目根目录)
+  - models/se_cnn_v2.py, dataset.py, data_generation/ (项目自带)
+
+Usage:
+    python anti_jamming/demo_closed_loop.py
+"""
+import os
+import sys
+
+import numpy as np
+import torch
+
+sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
+
+from models.se_cnn_v2 import create_se_cnn
+from dataset import TransformSpectrogram
+from data_generation.interference_generator import (
+    InterferenceGenerator, InterferenceParams,
+)
+from anti_jamming.notch_filter import frequency_notch
+
+JAMMING_NAMES = ['多音', '窄带', '宽带', '扫频', '梳状', '直接转发', '调制转发']
+
+
+def load_model(path='best_model_small_v2.pt'):
+    """加载 v2 模型权重 (回归归一化参数已存在 checkpoint 里)"""
+    model = create_se_cnn('small')
+    state = torch.load(path, map_location='cpu', weights_only=True)
+    model.load_state_dict(state)
+    model.eval()
+    return model
+
+
+def predict(model, transform, x_iq):
+    """IQ 信号 → 频谱图 → 模型前向 → (类型, 中心频率, 带宽, 扫频速率)
+
+    x_iq : np.ndarray, shape (2, N)
+    """
+    x = torch.from_numpy(np.ascontiguousarray(x_iq)).float()  # (2, N)
+    with torch.no_grad():
+        spec = transform(x).unsqueeze(0)                       # (1, 2, F, T)
+        out = model(spec)
+
+    type_pred = int(out['class_logits'].argmax(1).item())
+    center_freq = float(out['center_freq'][0].item())          # 物理 Hz (soft-argmax)
+    reg_phys = out['reg_params'][0] * model.reg_std + model.reg_mean  # 反归一化
+    bandwidth = float(reg_phys[0].item())                      # 物理 Hz
+    sweep_rate = float(reg_phys[1].item())                     # 物理 Hz/s
+    return type_pred, center_freq, bandwidth, sweep_rate
+
+
+def main():
+    np.random.seed(42)
+    torch.manual_seed(42)
+
+    fs = 100e6
+    n = 4096
+    gen = InterferenceGenerator(sample_rate=fs, signal_length=n)
+    transform = TransformSpectrogram(
+        device=torch.device('cpu'), n_fft=256, win_length=256,
+        hop_length=64, spec_mode='log_std')
+
+    model = load_model()
+    print('模型已加载: best_model_small_v2.pt (small, v2 中心频率频点分类版)')
+
+    snr_db = 20
+    jsr_db = 15
+
+    # 与 demo.py 相同的 7 组典型参数, 便于对照
+    cases = [
+        ('多音',   InterferenceParams(jamming_type=0, center_freq=20e6,  bandwidth=10e6, num_tones=5)),
+        ('窄带',   InterferenceParams(jamming_type=1, center_freq=-25e6, bandwidth=3e6)),
+        ('宽带',   InterferenceParams(jamming_type=2, center_freq=-10e6, bandwidth=60e6)),
+        ('扫频',   InterferenceParams(jamming_type=3, center_freq=0.0,   bandwidth=20e6, sweep_rate=50e6)),
+        ('梳状',   InterferenceParams(jamming_type=4, center_freq=18e6,  bandwidth=20e6, comb_teeth=6, tone_spacing=4e6)),
+        ('直接转发', InterferenceParams(jamming_type=5, center_freq=0.0,   bandwidth=gen.comm_bandwidth, repeater_delay=2e-6)),
+        ('调制转发', InterferenceParams(jamming_type=6, center_freq=30e6,  bandwidth=gen.comm_bandwidth, repeater_delay=2e-6)),
+    ]
+
+    print(f'SNR={snr_db}dB, JSR={jsr_db}dB, 通信带宽≈{gen.comm_bandwidth/1e6:.1f}MHz')
+    print(f'{"真实类型":<8} {"预测类型":<8} {"真实cf(MHz)":>12} {"预测cf(MHz)":>12} '
+          f'{"真实bw(MHz)":>12} {"预测bw(MHz)":>12} {"抑制量(dB)":>10}')
+    print('-' * 92)
+
+    for name, p in cases:
+        p.jsr_db = jsr_db
+        p.snr_db = snr_db
+
+        sample = gen.generate_sample(p)
+        rx = sample['x_iq'][0] + 1j * sample['x_iq'][1]            # 通信 + 干扰 + 噪声
+        comm = sample['x_iq_clean'][0] + 1j * sample['x_iq_clean'][1]  # 干净通信
+
+        # ① 模型识别 + 回归 (闭环第一步)
+        type_pred, cf_pred, bw_pred, _ = predict(model, transform, sample['x_iq'])
+
+        # ② 用模型回归出的中心频率/带宽去陷波 (闭环第二步)
+        bw_use = float(np.clip(bw_pred, 0.5e6, 80e6))             # 防异常值
+        rx_after = frequency_notch(rx, fs, cf_pred, bw_use)
+
+        # ③ 评估抑制量
+        jam_noise_before = rx - comm
+        p_before = np.mean(np.abs(jam_noise_before) ** 2)
+        residual = rx_after - comm
+        p_after = np.mean(np.abs(residual) ** 2)
+        suppress_db = 10 * np.log10(p_before / max(p_after, 1e-12))
+
+        print(f'{name:<8} {JAMMING_NAMES[type_pred]:<8} '
+              f'{p.center_freq/1e6:>12.1f} {cf_pred/1e6:>12.1f} '
+              f'{p.bandwidth/1e6:>12.1f} {bw_pred/1e6:>12.1f} '
+              f'{suppress_db:>10.2f}')
+
+
+if __name__ == '__main__':
+    main()
