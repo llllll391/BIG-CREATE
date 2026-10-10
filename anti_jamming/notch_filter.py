@@ -19,7 +19,7 @@ COMM_BANDWIDTH = 52 * 100e6 / 512
 
 
 def frequency_notch(rx, fs, center_freq, bandwidth, protect_bw=COMM_BANDWIDTH,
-                    guard_ratio=1.5):
+                    guard_ratio=1.5, rolloff=0.25):
     """
     对接收信号做频域陷波, 抑制指定频段的干扰。
 
@@ -39,6 +39,11 @@ def frequency_notch(rx, fs, center_freq, bandwidth, protect_bw=COMM_BANDWIDTH,
     guard_ratio : float
         陷波余量倍数。把陷波带放大到 guard_ratio * bandwidth,
         以覆盖滤波器滚降 / 边界谱线泄漏, 避免只削掉干扰的一半。
+    rolloff : float
+        陷波窗边缘的升余弦过渡带宽度 (占 bandwidth 的比例)。
+        矩形窗 (rolloff=0) 在频域有陡峭边沿, 反变换到时域会造成
+        sinc 振铃, 把干扰能量扩散到窗外的通信频段 —— 实测线性扫频
+        干扰下陷波后 BER 反而从 0 恶化到 1.2e-3。加升余弦滚降可消除。
 
     Returns
     -------
@@ -54,12 +59,17 @@ def frequency_notch(rx, fs, center_freq, bandwidth, protect_bw=COMM_BANDWIDTH,
 
     # 待陷波频段: 中心频率 ± guard_ratio * bandwidth/2 (留余量覆盖泄漏)
     half = bandwidth * guard_ratio / 2
-    lo = center_freq - half
-    hi = center_freq + half
-    in_notch = (freqs >= lo) & (freqs <= hi)
+    dist = np.abs(freqs - center_freq) - half      # <0 在陷波带内
 
-    # 只挖"通信频段之外"的部分 (保护通信信号不被误伤)
-    mask = ~(in_notch & ~in_protect)
+    # 升余弦过渡带: dist <= 0 全挖(0), dist >= tr 全留(1), 之间平滑过渡
+    tr = max(rolloff * bandwidth, 1e-9)
+    keep = np.zeros(n, dtype=np.float64)
+    keep[dist >= tr] = 1.0
+    edge = (dist > 0) & (dist < tr)
+    keep[edge] = 0.5 * (1.0 - np.cos(np.pi * dist[edge] / tr))
+
+    # 保护带内的频谱一律保留 (不能把通信信号本身挖掉)
+    mask = np.maximum(keep, in_protect.astype(np.float64))
 
     X_filtered = X * mask
     return np.fft.ifft(X_filtered).astype(np.complex64)

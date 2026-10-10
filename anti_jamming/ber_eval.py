@@ -51,9 +51,23 @@ from data_generation.interference_generator import (
 )
 from dataset import TransformSpectrogram
 from anti_jamming.notch_filter import frequency_notch
+from anti_jamming.ics_canceller import repeater_mitigate
 from anti_jamming.demo_closed_loop import load_model, predict
 
 JAMMING_NAMES = ['多音', '窄带', '宽带', '扫频', '梳状', '直接转发', '调制转发']
+
+# 干扰类型 → 抗干扰手段 (目标②的策略决策层)
+#   默认手段 = 频域陷波; type 5 直接转发同频重叠, 改用转发信道均衡抵消
+REPEATER_TYPES = {5}
+
+
+def mitigate(rx, fs, type_id, cf_pred, bw_pred):
+    """按识别出的干扰类型选择抗干扰手段 (策略决策层的核心)。"""
+    if type_id in REPEATER_TYPES:
+        # 直接转发: 同频, 频域不可分 → 二径信道估计 + 稳定逆滤波抵消
+        # (RF 域多抽头延迟线结构, 置于 ADC 之前, 同时保护动态范围)
+        return repeater_mitigate(rx, fs)
+    return frequency_notch(rx, fs, cf_pred, bw_pred)
 
 
 def gen_ofdm_tx(gen: InterferenceGenerator):
@@ -146,6 +160,9 @@ def main():
     ap.add_argument('--jsr', type=float, default=15.0, help='干信比 dB')
     ap.add_argument('--fullscale', type=float, default=3.0,
                     help='ADC 满量程 (相对通信 RMS=1); <=0 表示理想线性 ADC')
+    ap.add_argument('--router', choices=['model', 'oracle'], default='model',
+                    help='策略路由依据: model=用模型预测的类型(真实闭环); '
+                         'oracle=用真实类型(策略层性能上界)')
     ap.add_argument('--seed', type=int, default=42)
     args = ap.parse_args()
 
@@ -173,15 +190,20 @@ def main():
 
     print(f'SNR={args.snr}dB, JSR={args.jsr}dB, 每类型 {args.trials} 次 MC '
           f'({args.trials * 624} bit), 通信带宽≈{gen.comm_bandwidth/1e6:.1f}MHz')
+    print(f'策略路由 = {args.router}'
+          + ('  (用模型预测类型选手段, 真实闭环)'
+             if args.router == 'model' else
+             '  (用真实类型选手段, 只看策略层性能上界)'))
     print(f'{"干扰类型":<8} {"BER 无抗干扰":>14} {"BER 闭环抗干扰":>15} '
-          f'{"BER 无干扰上界":>15} {"改善倍数":>10}')
-    print('-' * 72)
+          f'{"BER 无干扰上界":>15} {"改善倍数":>10} {"识别准确率":>10}')
+    print('-' * 84)
 
     for name, p in cases:
         p.jsr_db = args.jsr
 
         err_no = err_anti = err_clean = 0
         total = 0
+        hit = 0
 
         for _ in range(args.trials):
             comm, tx_syms, active_idx, n_syms = gen_ofdm_tx(gen)
@@ -202,11 +224,13 @@ def main():
             err_no += e
             total += tot
 
-            # ② 闭环抗干扰: 模型识别 → 前端陷波(数字化前) → ADC → 解调
+            # ② 闭环抗干扰: 模型识别 → 策略路由选手段 → ADC → 解调
             type_pred, cf_pred, bw_pred, _ = predict(
                 model, transform, np.stack([rx.real, rx.imag]).astype(np.float32))
+            hit += int(type_pred == p.jamming_type)
+            route_type = p.jamming_type if args.router == 'oracle' else type_pred
             bw_use = float(np.clip(bw_pred, 0.5e6, 80e6))
-            rx_after = frequency_notch(rx, fs, cf_pred, bw_use)
+            rx_after = mitigate(rx, fs, route_type, cf_pred, bw_use)
             rx_syms = ofdm_demod(adc_saturate(rx_after, args.fullscale), gen, active_idx, n_syms)
             e, _ = compute_ber(tx_syms, rx_syms)
             err_anti += e
@@ -222,7 +246,7 @@ def main():
         gain = '∞' if ber_anti == 0 else f'{ber_no / ber_anti:.1f}x'
 
         print(f'{name:<8} {ber_no:>14.2e} {ber_anti:>15.2e} '
-              f'{ber_clean:>15.2e} {gain:>10}')
+              f'{ber_clean:>15.2e} {gain:>10} {hit/args.trials:>10.2f}')
 
 
 if __name__ == '__main__':

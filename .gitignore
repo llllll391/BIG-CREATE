@@ -2,6 +2,11 @@
 data/
 *.pt
 
+# 例外：训练好的模型权重 (19.3 MB)，需随代码分发给队友，否则
+# demo_closed_loop.py / ber_eval.py 拿到仓库后无法直接运行。
+# 注意：data/ 下的同名文件仍被上面 data/ 规则排除，不会入库。
+!best_model_small_v2.pt
+
 # Python
 __pycache__/
 *.pyc
