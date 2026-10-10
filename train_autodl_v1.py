@@ -1,21 +1,16 @@
 # -*- coding: utf-8 -*-
 """
-自包含训练脚本 v2 (AutoDL 版) —— 中心频率"频点分类"改进版
+自包含训练脚本 (AutoDL 版) —— 读 specs.pt 直接在 GPU 上训练 + 打印最终结果。
 
-相对 v1 的改动 (对应目标②闭环发现的"中心频率回归向均值收缩"问题):
-  - 中心频率从 soft-argmax+MSE 回归 改为 频点分类(32格)+交叉熵, 消除均值收缩;
-  - 中心频率分支从 pool3 后取特征 (频率轴 32 点), 定位更细;
-  - 回归头只输出 [带宽, 扫频速率] 2 维, 中心频率单独走分类头;
-  - 回归归一化参数 (mean/std) 直接写入模型 checkpoint, 推理不用再手动记录;
-  - 支持 --resume 用 v1 权重 (best_model_small.pt) 初始化共享层, 加速收敛。
-
-依赖: 只需要 torch + numpy (AutoDL 的 PyTorch 镜像自带)。
+特点:
+  - 不依赖 torchmetrics / 不依赖克隆仓库 / 不需要 torchaudio
+  - 只需要: torch + numpy (AutoDL 的 PyTorch 镜像自带)
+  - 与项目 train_cached.py 训练流程、随机划分(seed=42)、超参完全一致
 
 用法:
-    python train_autodl.py                                  # 默认 small, 30 epoch
-    python train_autodl.py --resume best_model_small.pt      # 用 v1 权重迁移初始化
-    python train_autodl.py --model medium --epochs 50
-    python train_autodl.py --specs /root/autodl-tmp/specs.pt
+    python train_autodl.py                              # 默认: specs.pt 在同目录, small 模型 60 epoch
+    python train_autodl.py --model medium --epochs 100  # 换更大模型 / 更多轮数
+    python train_autodl.py --specs /root/autodl-tmp/specs.pt   # 自定义数据路径
 """
 import os
 import sys
@@ -30,7 +25,7 @@ from torch.utils.data import DataLoader, TensorDataset, random_split
 from torch.optim import lr_scheduler
 
 
-# ==================== 模型定义 (与 models/se_cnn_v2.py 完全一致) ====================
+# ==================== 模型定义 (与 models/se_cnn.py 完全一致) ====================
 
 class SELayer(nn.Module):
     def __init__(self, channels, reduction=16):
@@ -74,9 +69,9 @@ class SEConvBlock(nn.Module):
 
 
 class SECNN(nn.Module):
-    def __init__(self, num_classes=7, input_channels=2, base_channels=32,
-                 dropout_rate=0.5, se_reduction=16, n_fft=256,
-                 sample_rate=100e6, n_cf_bins=32, cf_n_pools=3):
+    def __init__(self, num_classes=7, num_regression=3, input_channels=2,
+                 base_channels=32, dropout_rate=0.5, se_reduction=16,
+                 n_fft=256, sample_rate=100e6):
         super().__init__()
         ch = base_channels
         self.block1 = SEConvBlock(input_channels, ch, se_reduction)
@@ -112,15 +107,9 @@ class SECNN(nn.Module):
             nn.Linear(128, 2),
         )
 
-        # 中心频率分类头: 从 pool3 后的 32 点频率轴分支
-        self.cf_conv = nn.Conv2d(ch3, 1, kernel_size=1)
-        self.n_cf_bins = n_cf_bins
-        self.register_buffer('freq_coords_cf',
-                             self._build_freq_coords(n_fft, sample_rate, cf_n_pools))
-
-        # 回归归一化参数, 训练时写入, 随 checkpoint 保存
-        self.register_buffer('reg_mean', torch.zeros(2))
-        self.register_buffer('reg_std', torch.ones(2))
+        self.freq_conv = nn.Conv2d(ch5, 1, kernel_size=1)
+        self.center_affine = nn.Linear(1, 1)
+        self.register_buffer('freq_coords', self._build_freq_coords(n_fft, sample_rate))
 
         self._initialize_weights()
 
@@ -131,7 +120,6 @@ class SECNN(nn.Module):
         x = self.pool2(x)
         x = self.block3(x)
         x = self.pool3(x)
-        cf_feat = x
         x = self.block4(x)
         x = self.pool4(x)
         feat_map = self.block5(x)
@@ -139,27 +127,19 @@ class SECNN(nn.Module):
         cls_feat = self.global_pool(feat_map).flatten(1)
         class_logits = self.classifier(cls_feat)
 
-        cf_logits = self.cf_conv(cf_feat)
-        cf_logits = cf_logits.mean(dim=3).squeeze(1)
-        cf_prob = cf_logits.softmax(dim=1)
-        center_freq = (cf_prob * self.freq_coords_cf.view(1, -1)).sum(dim=1)
+        attn = self.freq_conv(feat_map)
+        attn = attn.mean(dim=3)
+        attn = attn.softmax(dim=2)
+        center_norm = (attn * self.freq_coords.view(1, 1, -1)).sum(dim=2)
+        center_z = self.center_affine(center_norm)
 
         bw_sr = self.regressor_bw_sr(cls_feat)
-        reg_params = torch.cat([bw_sr[:, 0:1], bw_sr[:, 1:2]], dim=1)
+        reg_params = torch.cat([bw_sr[:, 0:1], center_z, bw_sr[:, 1:2]], dim=1)
 
-        return {
-            'class_logits': class_logits,
-            'reg_params': reg_params,
-            'cf_logits': cf_logits,
-            'center_freq': center_freq,
-            'features': cls_feat,
-        }
-
-    def denormalize_reg(self, reg_params):
-        return reg_params * self.reg_std + self.reg_mean
+        return {'class_logits': class_logits, 'reg_params': reg_params, 'features': cls_feat}
 
     @staticmethod
-    def _build_freq_coords(n_fft, sample_rate, n_pools=3):
+    def _build_freq_coords(n_fft, sample_rate, n_pools=4):
         fs = sample_rate
         freqs = np.empty(n_fft, dtype=np.float64)
         freqs[:n_fft // 2] = np.arange(n_fft // 2) * fs / n_fft
@@ -167,7 +147,7 @@ class SECNN(nn.Module):
         group = 2 ** n_pools
         usable = n_fft // group * group
         pooled = freqs[:usable].reshape(-1, group).mean(axis=1)
-        return torch.tensor(pooled, dtype=torch.float32)
+        return torch.tensor(pooled / (fs / 2), dtype=torch.float32)
 
     def _initialize_weights(self):
         for m in self.modules():
@@ -189,15 +169,15 @@ class SECNN(nn.Module):
         return sum(p.numel() for p in self.parameters())
 
 
-def create_se_cnn(variant='small', num_classes=7, input_channels=2):
+def create_se_cnn(variant='small', num_classes=7, num_regression=3, input_channels=2):
     configs = {'tiny': 16, 'small': 32, 'medium': 64, 'large': 128}
     if variant not in configs:
         raise ValueError('Unknown variant: ' + variant)
-    return SECNN(num_classes=num_classes, input_channels=input_channels,
-                 base_channels=configs[variant])
+    return SECNN(num_classes=num_classes, num_regression=num_regression,
+                 input_channels=input_channels, base_channels=configs[variant])
 
 
-# ==================== 损失 + 回归归一化 ====================
+# ==================== 损失 + 回归归一化 (与 train.py 一致) ====================
 
 class RegressionNormalizer:
     def __init__(self, mean=None, std=None):
@@ -221,31 +201,21 @@ class RegressionNormalizer:
 
 
 class MultiTaskLoss(nn.Module):
-    def __init__(self, cls_weight=1.0, reg_weight=0.5, cf_weight=1.0):
+    def __init__(self, cls_weight=1.0, reg_weight=0.5):
         super().__init__()
         self.cls_weight = cls_weight
         self.reg_weight = reg_weight
-        self.cf_weight = cf_weight
         self.cls_criterion = nn.CrossEntropyLoss()
         self.reg_criterion = nn.MSELoss()
-        self.cf_criterion = nn.CrossEntropyLoss()
 
     def forward(self, outputs, targets):
         cls_loss = self.cls_criterion(outputs['class_logits'], targets['type_label'])
         reg_loss = self.reg_criterion(outputs['reg_params'], targets['reg_targets'])
-        cf_loss = self.cf_criterion(outputs['cf_logits'], targets['cf_bin'])
-        total = self.cls_weight * cls_loss + self.reg_weight * reg_loss + self.cf_weight * cf_loss
-        return {'total': total, 'cls': cls_loss, 'reg': reg_loss, 'cf': cf_loss}
+        total = self.cls_weight * cls_loss + self.reg_weight * reg_loss
+        return {'total': total, 'cls': cls_loss, 'reg': reg_loss}
 
 
-def cf_bin_labels(model, cf_true):
-    """真实中心频率 (Hz) -> 32 个频点里最近的格子索引"""
-    coords = model.freq_coords_cf  # (32,)
-    diff = (coords.unsqueeze(0) - cf_true.unsqueeze(1)).abs()  # (B, 32)
-    return diff.argmin(dim=1)
-
-
-# ==================== 评估指标 (纯 numpy) ====================
+# ==================== 评估指标 (纯 numpy, 不依赖 sklearn) ====================
 
 def build_confusion_matrix(true, pred, n_classes=7):
     cm = np.zeros((n_classes, n_classes), dtype=np.int64)
@@ -270,12 +240,10 @@ def main():
     ap.add_argument('--specs', type=str, default='specs.pt', help='specs.pt 的路径')
     ap.add_argument('--model', type=str, default='small',
                     choices=['tiny', 'small', 'medium', 'large'])
-    ap.add_argument('--epochs', type=int, default=30)
+    ap.add_argument('--epochs', type=int, default=60)
     ap.add_argument('--batch_size', type=int, default=128)
     ap.add_argument('--lr', type=float, default=1e-3)
     ap.add_argument('--seed', type=int, default=42)
-    ap.add_argument('--resume', type=str, default='best_model_small.pt',
-                    help='v1 权重路径, 用于迁移初始化共享层 (不存在则跳过)')
     args = ap.parse_args()
 
     torch.manual_seed(args.seed)
@@ -285,6 +253,7 @@ def main():
     if device.type != 'cuda':
         print('!!! 警告: 没有检测到 GPU, 会非常慢。请确认实例选了 GPU 并已开机。')
 
+    # === 加载数据 ===
     if not os.path.exists(args.specs):
         print(f'找不到文件 {args.specs}，请确认 specs.pt 已经上传到实例。')
         sys.exit(1)
@@ -298,6 +267,7 @@ def main():
     N = spec.shape[0]
     print(f'已加载 {N} 个样本, 频谱形状 {tuple(spec.shape)}')
 
+    # === 划分 (与项目一致: val 10%, test 20%, seed 42) ===
     n_test = int(N * 0.2)
     n_val = int(N * 0.1)
     n_train = N - n_val - n_test
@@ -311,29 +281,18 @@ def main():
     val_loader = DataLoader(val_ds, batch_size=args.batch_size, shuffle=False)
     test_loader = DataLoader(test_ds, batch_size=args.batch_size, shuffle=False)
 
+    # === 模型 ===
     model = create_se_cnn(variant=args.model).to(device)
     print(f'模型 {args.model}: {model.get_num_params():,} 个参数')
 
-    # 迁移初始化: 用 v1 权重加载共享层 (backbone/分类头/带宽扫频头)
-    if args.resume and os.path.exists(args.resume):
-        ckpt = torch.load(args.resume, map_location='cpu', weights_only=True)
-        missing, unexpected = model.load_state_dict(ckpt, strict=False)
-        n_loaded = len(ckpt) - len(unexpected)
-        print(f'迁移初始化: 从 {args.resume} 加载 {n_loaded} 个共享层, '
-              f'新增随机初始化 {len(missing)} 个 (中心频率分类头)')
-    else:
-        print('未找到 resume 权重, 从头训练')
-
-    # 回归归一化只针对 [带宽, 扫频速率] 2 维 (中心频率走分类, 不需要归一化)
     normalizer = RegressionNormalizer()
     train_idx = train_ds.indices
-    raw = torch.stack([bw[train_idx], sr[train_idx]], dim=1)
+    raw = torch.stack([bw[train_idx], cf[train_idx], sr[train_idx]], dim=1)
     normalizer.fit(raw)
-    model.reg_mean.copy_(normalizer.mean)
-    model.reg_std.copy_(normalizer.std)
-    print('回归归一化 mean=', normalizer.mean.tolist(), ' std=', normalizer.std.tolist())
+    print('回归目标标准化 mean=', normalizer.mean.tolist(),
+          ' std=', normalizer.std.tolist())
 
-    criterion = MultiTaskLoss(cls_weight=1.0, reg_weight=0.5, cf_weight=1.0)
+    criterion = MultiTaskLoss(cls_weight=1.0, reg_weight=0.5)
     optimizer = torch.optim.AdamW(model.parameters(), lr=args.lr, weight_decay=1e-4)
     scheduler = lr_scheduler.ReduceLROnPlateau(optimizer, mode='min', factor=0.5,
                                                patience=10, threshold=1e-4)
@@ -348,13 +307,11 @@ def main():
         for s, y, b, c, r in loader:
             s = s.to(device)
             y = y.to(device)
-            c = c.to(device)
-            reg_t = normalizer.normalize(torch.stack([b, r], dim=1).to(device))
-            cf_bin = cf_bin_labels(model, c)
+            reg_t = normalizer.normalize(torch.stack([b, c, r], dim=1).to(device))
             if train:
                 optimizer.zero_grad()
             out = model(s)
-            loss = criterion(out, {'type_label': y, 'reg_targets': reg_t, 'cf_bin': cf_bin})
+            loss = criterion(out, {'type_label': y, 'reg_targets': reg_t})
             if train:
                 loss['total'].backward()
                 optimizer.step()
@@ -363,6 +320,7 @@ def main():
             losses.append(loss['total'].item() * y.size(0))
         return sum(losses) / total, cls_correct / total
 
+    # === 训练 ===
     best_val = float('inf')
     best_state = None
     t0 = time.time()
@@ -382,26 +340,19 @@ def main():
     # === 测试集评估 ===
     model.load_state_dict(best_state)
     model.eval()
-    all_pred, all_true = [], []
-    all_cf_pred, all_cf_true = [], []
-    all_rp, all_rt = [], []
+    all_pred, all_true, all_rp, all_rt = [], [], [], []
     with torch.no_grad():
         for s, y, b, c, r in test_loader:
             s = s.to(device)
             y = y.to(device)
-            c = c.to(device)
-            reg_t = normalizer.normalize(torch.stack([b, r], dim=1).to(device))
+            reg_t = normalizer.normalize(torch.stack([b, c, r], dim=1).to(device))
             out = model(s)
             all_pred.append(out['class_logits'].argmax(1).cpu())
             all_true.append(y.cpu())
-            all_cf_pred.append(out['center_freq'].cpu())
-            all_cf_true.append(c.cpu())
             all_rp.append(normalizer.denormalize(out['reg_params'].cpu()))
             all_rt.append(normalizer.denormalize(reg_t.cpu()))
     pred = torch.cat(all_pred).numpy()
     true = torch.cat(all_true).numpy()
-    cf_pred = torch.cat(all_cf_pred).numpy()
-    cf_true = torch.cat(all_cf_true).numpy()
     rp = torch.cat(all_rp).numpy()
     rt = torch.cat(all_rt).numpy()
 
@@ -419,14 +370,13 @@ def main():
         m = true == i
         print(f'  {names[i]}: {(pred[m]==i).sum()/m.sum():.4f}')
     print('=== 测试集回归 (物理单位) ===')
-    print(f'  中心频率 MAE = {np.abs(cf_pred - cf_true).mean()/1e6:.3f} MHz')
-    pnames = ['带宽 (Hz)', '扫频速率 (Hz/s)']
+    pnames = ['带宽 (Hz)', '中心频率 (Hz)', '扫频速率 (Hz/s)']
     for i, pn in enumerate(pnames):
         print(f'  {pn}: MAE = {np.abs(rp[:, i] - rt[:, i]).mean():.3e}')
 
-    out_model = f'best_model_{args.model}_v2.pt'
+    out_model = f'best_model_{args.model}.pt'
     torch.save(model.state_dict(), out_model)
-    print(f'模型已保存为 {out_model} (含回归归一化参数, 可在 JupyterLab 右侧下载)')
+    print(f'模型已保存为 {out_model} (可在 JupyterLab 左侧文件栏右键下载)')
 
 
 if __name__ == '__main__':
