@@ -37,7 +37,7 @@ def main():
         ('多音',   InterferenceParams(jamming_type=0, center_freq=20e6,  bandwidth=10e6, num_tones=5)),
         ('窄带',   InterferenceParams(jamming_type=1, center_freq=-25e6, bandwidth=3e6)),
         ('宽带',   InterferenceParams(jamming_type=2, center_freq=-10e6, bandwidth=60e6)),
-        ('扫频',   InterferenceParams(jamming_type=3, center_freq=0.0,   bandwidth=20e6, sweep_rate=50e6)),
+        ('扫频',   InterferenceParams(jamming_type=3, center_freq=0.0,   bandwidth=20e6, sweep_rate=4.88e11)),  # 20MHz/40.96µs≈4.88e11 Hz/s
         ('梳状',   InterferenceParams(jamming_type=4, center_freq=18e6,  bandwidth=20e6, comb_teeth=6, tone_spacing=4e6)),
         ('直接转发', InterferenceParams(jamming_type=5, center_freq=0.0,   bandwidth=gen.comm_bandwidth, repeater_delay=2e-6)),
         ('调制转发', InterferenceParams(jamming_type=6, center_freq=30e6,  bandwidth=gen.comm_bandwidth, repeater_delay=2e-6)),

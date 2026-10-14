@@ -1,0 +1,142 @@
+"""
+闭环时延实测 (目标②文档承诺 <10 ms)
+
+度量"识别 → 对抗"闭环单帧 (4096 样本 = 40.96 µs 空口) 的端到端处理耗时:
+    STFT 频谱图 → 模型前向(识别+回归) → 抗干扰手段 → OFDM 解调
+
+与文档承诺对照: BER评估初步结果 / 抗干扰方案设计 里承诺闭环 <10 ms。
+
+Usage:
+    python anti_jamming/measure_latency.py [--n 200]
+"""
+import argparse
+import os
+import sys
+import time
+
+if hasattr(sys.stdout, 'reconfigure'):
+    try:
+        sys.stdout.reconfigure(encoding='utf-8')
+    except Exception:
+        pass
+
+import numpy as np
+import torch
+
+sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
+
+from models.se_cnn_v2 import create_se_cnn
+from dataset import TransformSpectrogram
+from data_generation.interference_generator import (
+    InterferenceGenerator, InterferenceParams,
+)
+from anti_jamming.notch_filter import frequency_notch
+from anti_jamming.ics_canceller import repeater_mitigate
+from anti_jamming.frft_mitigate import frft_mitigate
+from anti_jamming.demo_closed_loop import predict
+
+
+def timeit(fn, n=200):
+    """返回单次调用耗时 (ms)。先预热 10 次再计时。"""
+    for _ in range(10):
+        fn()
+    t0 = time.perf_counter()
+    for _ in range(n):
+        fn()
+    return (time.perf_counter() - t0) / n * 1000.0
+
+
+def main():
+    ap = argparse.ArgumentParser()
+    ap.add_argument('--n', type=int, default=200, help='计时循环次数')
+    args = ap.parse_args()
+
+    fs, N = 100e6, 4096
+    gen = InterferenceGenerator(sample_rate=fs, signal_length=N)
+    transform = TransformSpectrogram(
+        device=torch.device('cpu'), n_fft=256, win_length=256,
+        hop_length=64, spec_mode='log_std')
+    model = create_se_cnn('small')
+    model.load_state_dict(torch.load(
+        os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))),
+                     'best_model_small_v2.pt'),
+        map_location='cpu', weights_only=True))
+    model.eval()
+
+    # 每种干扰类型一个样本 (用于计时各手段)
+    cases = [
+        ('多音(陷波)',  InterferenceParams(jamming_type=0, center_freq=20e6,  bandwidth=10e6, num_tones=5)),
+        ('窄带(陷波)',  InterferenceParams(jamming_type=1, center_freq=-25e6, bandwidth=3e6)),
+        ('宽带(陷波)',  InterferenceParams(jamming_type=2, center_freq=-10e6, bandwidth=60e6)),
+        ('扫频(FRFT)',  InterferenceParams(jamming_type=3, center_freq=0.0,   bandwidth=20e6, sweep_rate=4.88e11)),
+        ('梳状(陷波)',  InterferenceParams(jamming_type=4, center_freq=18e6,  bandwidth=20e6, comb_teeth=6, tone_spacing=4e6)),
+        ('直接转发(ICS)', InterferenceParams(jamming_type=5, center_freq=0.0,  bandwidth=gen.comm_bandwidth, repeater_delay=2e-6)),
+        ('调制转发(陷波)', InterferenceParams(jamming_type=6, center_freq=30e6, bandwidth=gen.comm_bandwidth, repeater_delay=2e-6)),
+    ]
+
+    print(f'设备: CPU, 每帧 {N} 样本 (空口 40.96 µs), 计时 {args.n} 次取均值')
+    print(f'{"环节":<16} {"耗时(ms)":>12}')
+    print('-' * 30)
+
+    # ① STFT (所有类型共用)
+    x_iq_any = gen.generate_sample(cases[0][1])['x_iq']
+    t_stft = timeit(lambda: transform(torch.from_numpy(
+        np.ascontiguousarray(x_iq_any)).float()), args.n)
+    print(f'{"① STFT 频谱图":<16} {t_stft:>10.3f}')
+
+    # ② 模型前向 (识别 + 回归, predict 含 STFT, 这里算模型纯前向)
+    t_predict = timeit(lambda: predict(model, transform, x_iq_any), args.n)
+    print(f'{"② 模型前向(含STFT)":<16} {t_predict:>10.3f}')
+
+    # ③④ 各手段 + 解调
+    print()
+    print(f'{"类型":<16} {"STFT+前向":>12} {"手段":>12} {"解调":>12} {"合计":>12}')
+    print('-' * 64)
+
+    n_fft, n_active, cp_len = gen.OFDM_NFFT, gen.OFDM_N_ACTIVE, gen.OFDM_CP_LEN
+    active_idx = (np.concatenate([
+        np.arange(-n_active // 2, 0), np.arange(1, n_active // 2 + 1),
+    ])) % n_fft
+    n_symbols = max(1, N // (n_fft + cp_len))
+
+    def ofdm_demod(rx):
+        syms = []
+        for i in range(n_symbols):
+            seg = rx[i * (n_fft + cp_len) + cp_len: i * (n_fft + cp_len) + cp_len + n_fft]
+            syms.append(np.fft.fft(seg)[active_idx])
+        return syms
+
+    for name, p in cases:
+        p.jsr_db = 15.0
+        p.snr_db = 20.0
+        sample = gen.generate_sample(p)
+        x_iq = sample['x_iq']
+        rx = x_iq[0] + 1j * x_iq[1]
+
+        # 用模型预测类型来路由 (真实闭环)
+        type_pred, cf_pred, bw_pred, sr_pred = predict(model, transform, x_iq)
+        bw_use = float(np.clip(bw_pred, 0.5e6, 80e6))
+
+        def do_mitigate():
+            if type_pred == 5:
+                return repeater_mitigate(rx, fs)
+            if type_pred == 3:
+                return frft_mitigate(rx, fs, sr_pred, cf_pred, bw_pred)
+            return frequency_notch(rx, fs, cf_pred, bw_use)
+
+        t_mit = timeit(do_mitigate, args.n)
+        rx_after = do_mitigate()
+        t_demod = timeit(lambda: ofdm_demod(rx_after), args.n)
+
+        total = t_predict + t_mit + t_demod
+        print(f'{name:<16} {t_predict:>10.3f} {t_mit:>10.3f} '
+              f'{t_demod:>10.3f} {total:>10.3f}')
+
+    print()
+    print('注: 合计 = ②模型前向(含STFT) + 手段 + 解调。'
+          'FRFT 已优化到只做 DPT 迭代 (~8ms, 不再做幅度谱峰搜索); '
+          '真正的瓶颈是模型前向 (~22ms CPU), 与 <10ms 承诺的差距在模型加速/量化。')
+
+
+if __name__ == '__main__':
+    main()

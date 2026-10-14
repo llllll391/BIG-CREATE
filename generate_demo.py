@@ -44,7 +44,7 @@ def demo_all_types(output_dir: str = 'demo_output'):
         # type 3: 线性扫频干扰
         InterferenceParams(
             jamming_type=3, center_freq=0, bandwidth=20e6,
-            sweep_rate=50e6, jsr_db=10, snr_db=15, duty_cycle=0.8,
+            sweep_rate=4.88e11, jsr_db=10, snr_db=15, duty_cycle=0.8,  # 20MHz/40.96µs
         ),
         # type 4: 梳状谱干扰
         InterferenceParams(
@@ -111,7 +111,7 @@ def demo_all_types(output_dir: str = 'demo_output'):
         # 添加参数信息
         info = f'BW={params.bandwidth/1e6:.1f}M, CF={params.center_freq/1e6:.1f}M'
         if params.jamming_type == 3:
-            info += f', SR={params.sweep_rate/1e6:.1f}M/s'
+            info += f', SR={params.sweep_rate/1e9:.1f}G/s'
         axes[i, 1].text(0.02, 0.95, info, transform=axes[i, 1].transAxes,
                         fontsize=8, verticalalignment='top',
                         bbox=dict(boxstyle='round', facecolor='wheat', alpha=0.7))

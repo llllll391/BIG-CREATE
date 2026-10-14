@@ -95,7 +95,7 @@ def build_dataset(
         3: {  # 线性扫频
             'cf_range': (-30e6, 30e6),
             'bw_range': (2e6, 20e6),
-            'sr_range': (1e6, 100e6),
+            'sweep_factor_range': (1.0, 2.0),   # 扫频在样本窗口内扫过 sweep_factor × bandwidth
             'duty_range': (0.5, 1.0),
         },
         4: {  # 梳状谱
@@ -142,7 +142,12 @@ def build_dataset(
                 params.num_tones = np.random.randint(*cfg['num_tones_range'])
                 params.tone_spacing = np.random.uniform(*cfg['tone_spacing_range'])
             elif j_type == 3:  # 线性扫频
-                params.sweep_rate = np.random.uniform(*cfg['sr_range'])
+                # 扫频速率 = 扫过的频率范围 / 样本时长。旧 sr_range=(1e6,100e6) Hz/s
+                # 在 40.96µs 内只扫 41Hz~4kHz，实为固定单音(bug)。改为按带宽缩放：
+                # 窗口内扫过 sweep_factor(1~2)× bandwidth，量级 ≈ 4.9e10~9.8e11 Hz/s。
+                T = signal_length / sample_rate
+                sweep_factor = np.random.uniform(*cfg['sweep_factor_range'])
+                params.sweep_rate = sweep_factor * params.bandwidth / T
                 params.duty_cycle = np.random.uniform(*cfg['duty_range'])
             elif j_type == 4:  # 梳状谱
                 params.comb_teeth = np.random.randint(*cfg['comb_teeth_range'])

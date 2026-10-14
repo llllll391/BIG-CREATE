@@ -56,6 +56,15 @@ H(z) 的零点满足 z^{τ} = -a → |z| = |a|^{1/τ} > 1 (转发增益 |a| > 1)
   - 任晓亚 (2007) LMS / NLMS / 变步长 LMS 选型结论:
     变步长 LMS 收敛最快 (约 100 次迭代) 且稳态 MSE 最低
 """
+import sys
+
+# Windows 控制台默认 GBK 会乱码, 强制 UTF-8 输出 (自检 _demo 里含 τ̂/â 组合字符)
+if hasattr(sys.stdout, 'reconfigure'):
+    try:
+        sys.stdout.reconfigure(encoding='utf-8')
+    except Exception:
+        pass
+
 import numpy as np
 
 # OFDM 结构参数 (与 data_generation/interference_generator.py 一致),

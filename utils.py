@@ -256,7 +256,7 @@ def generate_sample_visualization(
     fig.suptitle(
         f'{type_name}\n'
         f'BW={params.bandwidth/1e6:.1f}MHz, CF={params.center_freq/1e6:.1f}MHz, '
-        f'SR={params.sweep_rate/1e6:.1f}MHz/s, JSR={params.jsr_db:.1f}dB, SNR={params.snr_db:.1f}dB'
+        f'SR={params.sweep_rate/1e9:.1f}GHz/s, JSR={params.jsr_db:.1f}dB, SNR={params.snr_db:.1f}dB'
     )
     plt.tight_layout()
     plt.savefig(output_path, dpi=150, bbox_inches='tight')

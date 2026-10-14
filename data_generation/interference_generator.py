@@ -492,7 +492,7 @@ class InterferenceGenerator:
                       jsr_range: Tuple[float, float] = (-10, 20),
                       bw_range: Tuple[float, float] = (0.5e6, 20e6),
                       cf_range: Tuple[float, float] = (-40e6, 40e6),
-                      sr_range: Tuple[float, float] = (1e6, 100e6)) -> InterferenceParams:
+                      sweep_factor_range: Tuple[float, float] = (1.0, 2.0)) -> InterferenceParams:
         """
         随机生成干扰参数
 
@@ -500,7 +500,7 @@ class InterferenceGenerator:
         ----------
         jamming_type : int or None
             若为 None 则随机选择一种干扰类型
-        snr_range, jsr_range, bw_range, cf_range, sr_range:
+        snr_range, jsr_range, bw_range, cf_range, sweep_factor_range:
             各参数的取值范围
 
         Returns
@@ -524,9 +524,11 @@ class InterferenceGenerator:
             duty_cycle=np.random.uniform(0.5, 1.0),
         )
 
-        # 线性扫频的扫频速率
+        # 线性扫频的扫频速率: 按带宽缩放, 窗口内扫过 sweep_factor × bandwidth
         if jamming_type == 3:
-            params.sweep_rate = np.random.uniform(*sr_range)
+            T = self.signal_length / self.sample_rate
+            sweep_factor = np.random.uniform(*sweep_factor_range)
+            params.sweep_rate = sweep_factor * params.bandwidth / T
         else:
             params.sweep_rate = 0.0  # 非扫频类型设为 0
 

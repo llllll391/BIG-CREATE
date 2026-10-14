@@ -52,21 +52,27 @@ from data_generation.interference_generator import (
 from dataset import TransformSpectrogram
 from anti_jamming.notch_filter import frequency_notch
 from anti_jamming.ics_canceller import repeater_mitigate
+from anti_jamming.frft_mitigate import frft_mitigate
 from anti_jamming.demo_closed_loop import load_model, predict
 
 JAMMING_NAMES = ['多音', '窄带', '宽带', '扫频', '梳状', '直接转发', '调制转发']
 
 # 干扰类型 → 抗干扰手段 (目标②的策略决策层)
-#   默认手段 = 频域陷波; type 5 直接转发同频重叠, 改用转发信道均衡抵消
+#   默认手段 = 频域陷波; type 5 直接转发同频重叠 → 转发信道均衡抵消;
+#   type 3 线性扫频扫过通信频段 → FRFT 域窄陷波
 REPEATER_TYPES = {5}
+SWEEP_TYPES = {3}
 
 
-def mitigate(rx, fs, type_id, cf_pred, bw_pred):
+def mitigate(rx, fs, type_id, cf_pred, bw_pred, sr_pred):
     """按识别出的干扰类型选择抗干扰手段 (策略决策层的核心)。"""
     if type_id in REPEATER_TYPES:
         # 直接转发: 同频, 频域不可分 → 二径信道估计 + 稳定逆滤波抵消
         # (RF 域多抽头延迟线结构, 置于 ADC 之前, 同时保护动态范围)
         return repeater_mitigate(rx, fs)
+    if type_id in SWEEP_TYPES:
+        # 线性扫频: 扫过通信频段, 固定陷波压不住 → 匹配啁啾率的 FRFT 域窄陷波
+        return frft_mitigate(rx, fs, sr_pred, cf_pred, bw_pred)
     return frequency_notch(rx, fs, cf_pred, bw_pred)
 
 
@@ -182,7 +188,7 @@ def main():
         ('多音',   InterferenceParams(jamming_type=0, center_freq=20e6,  bandwidth=10e6, num_tones=5)),
         ('窄带',   InterferenceParams(jamming_type=1, center_freq=-25e6, bandwidth=3e6)),
         ('宽带',   InterferenceParams(jamming_type=2, center_freq=-10e6, bandwidth=60e6)),
-        ('扫频',   InterferenceParams(jamming_type=3, center_freq=0.0,   bandwidth=20e6, sweep_rate=50e6)),
+        ('扫频',   InterferenceParams(jamming_type=3, center_freq=0.0,   bandwidth=20e6, sweep_rate=4.88e11)),  # 20MHz/40.96µs≈4.88e11 Hz/s
         ('梳状',   InterferenceParams(jamming_type=4, center_freq=18e6,  bandwidth=20e6, comb_teeth=6, tone_spacing=4e6)),
         ('直接转发', InterferenceParams(jamming_type=5, center_freq=0.0,   bandwidth=gen.comm_bandwidth, repeater_delay=2e-6)),
         ('调制转发', InterferenceParams(jamming_type=6, center_freq=30e6,  bandwidth=gen.comm_bandwidth, repeater_delay=2e-6)),
@@ -225,12 +231,12 @@ def main():
             total += tot
 
             # ② 闭环抗干扰: 模型识别 → 策略路由选手段 → ADC → 解调
-            type_pred, cf_pred, bw_pred, _ = predict(
+            type_pred, cf_pred, bw_pred, sr_pred = predict(
                 model, transform, np.stack([rx.real, rx.imag]).astype(np.float32))
             hit += int(type_pred == p.jamming_type)
             route_type = p.jamming_type if args.router == 'oracle' else type_pred
             bw_use = float(np.clip(bw_pred, 0.5e6, 80e6))
-            rx_after = mitigate(rx, fs, route_type, cf_pred, bw_use)
+            rx_after = mitigate(rx, fs, route_type, cf_pred, bw_use, sr_pred)
             rx_syms = ofdm_demod(adc_saturate(rx_after, args.fullscale), gen, active_idx, n_syms)
             e, _ = compute_ber(tx_syms, rx_syms)
             err_anti += e
