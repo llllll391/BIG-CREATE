@@ -50,8 +50,32 @@ class SELayer(nn.Module):
         return x * y
 
 
+class SpatialAttention(nn.Module):
+    """空间注意力 (CBAM 里的 SAM 部分)
+
+    与 SELayer 的区别:
+      - SELayer 输出 C 维向量 -> 整条通道统一缩放 (回答"哪些通道重要")
+      - 本模块输出 HxW 权重图 -> 逐像素缩放 (回答"时频图上哪块区域重要")
+
+    接法按 CBAM 原文的顺序: 先通道注意力, 再空间注意力。
+    """
+
+    def __init__(self, kernel_size=7):
+        super().__init__()
+        padding = kernel_size // 2
+        self.conv = nn.Conv2d(2, 1, kernel_size=kernel_size, padding=padding, bias=False)
+        self.bn = nn.BatchNorm2d(1)
+
+    def forward(self, x):
+        avg_out = x.mean(dim=1, keepdim=True)
+        max_out, _ = x.max(dim=1, keepdim=True)
+        y = torch.cat([avg_out, max_out], dim=1)
+        y = self.bn(self.conv(y))
+        return x * torch.sigmoid(y)
+
+
 class SEConvBlock(nn.Module):
-    def __init__(self, in_ch, out_ch, se_reduction=16, double_conv=False):
+    def __init__(self, in_ch, out_ch, se_reduction=16, double_conv=False, use_sam=False):
         super().__init__()
         layers = [
             nn.Conv2d(in_ch, out_ch, kernel_size=3, padding=1),
@@ -66,36 +90,40 @@ class SEConvBlock(nn.Module):
             ]
         self.conv = nn.Sequential(*layers)
         self.se = SELayer(out_ch, se_reduction)
+        self.sam = SpatialAttention() if use_sam else None
 
     def forward(self, x):
         x = self.conv(x)
         x = self.se(x)
+        if self.sam is not None:
+            x = self.sam(x)
         return x
 
 
 class SECNN(nn.Module):
     def __init__(self, num_classes=7, input_channels=2, base_channels=32,
                  dropout_rate=0.5, se_reduction=16, n_fft=256,
-                 sample_rate=100e6, n_cf_bins=32, cf_n_pools=3):
+                 sample_rate=100e6, n_cf_bins=32, cf_n_pools=3, use_sam=False):
         super().__init__()
         ch = base_channels
-        self.block1 = SEConvBlock(input_channels, ch, se_reduction)
+        self.block1 = SEConvBlock(input_channels, ch, se_reduction, use_sam=use_sam)
         self.pool1 = nn.MaxPool2d(2)
 
         ch2 = ch * 2
-        self.block2 = SEConvBlock(ch, ch2, se_reduction)
+        self.block2 = SEConvBlock(ch, ch2, se_reduction, use_sam=use_sam)
         self.pool2 = nn.MaxPool2d(2)
 
         ch3 = ch2 * 2
-        self.block3 = SEConvBlock(ch2, ch3, se_reduction, double_conv=True)
+        self.block3 = SEConvBlock(ch2, ch3, se_reduction, double_conv=True, use_sam=use_sam)
         self.pool3 = nn.MaxPool2d(2)
 
         ch4 = ch3 * 2
-        self.block4 = SEConvBlock(ch3, ch4, se_reduction, double_conv=True)
+        self.block4 = SEConvBlock(ch3, ch4, se_reduction, double_conv=True, use_sam=use_sam)
         self.pool4 = nn.MaxPool2d(2)
 
         ch5 = ch4 * 2
-        self.block5 = SEConvBlock(ch4, ch5, se_reduction, double_conv=True)
+        self.block5 = SEConvBlock(ch4, ch5, se_reduction, double_conv=True, use_sam=use_sam)
+        self.use_sam = use_sam
 
         self.global_pool = nn.AdaptiveAvgPool2d(1)
         self.feature_dim = ch5
@@ -189,12 +217,48 @@ class SECNN(nn.Module):
         return sum(p.numel() for p in self.parameters())
 
 
-def create_se_cnn(variant='small', num_classes=7, input_channels=2):
+def create_se_cnn(variant='small', num_classes=7, input_channels=2, use_sam=False):
     configs = {'tiny': 16, 'small': 32, 'medium': 64, 'large': 128}
     if variant not in configs:
         raise ValueError('Unknown variant: ' + variant)
     return SECNN(num_classes=num_classes, input_channels=input_channels,
-                 base_channels=configs[variant])
+                 base_channels=configs[variant], use_sam=use_sam)
+
+
+def count_flops(model, input_shape=(1, 2, 256, 61), device=None):
+    """粗略统计一次前向的乘加次数 (MACs), 只算 Conv2d 与 Linear。
+
+    用途: 申请书里"轻量化/端侧部署"的论述目前只有参数量, 没有计算量,
+    补上这个数字 (配合 get_num_params) 才能支撑端侧可行性论证。
+    注意: 未计入 BN / 池化 / 逐元素运算, 属于量级估计。
+    """
+    counter = {'macs': 0}
+    handles = []
+
+    def conv_hook(m, inp, out):
+        oh, ow = out.shape[-2], out.shape[-1]
+        k = m.kernel_size[0] * m.kernel_size[1]
+        counter['macs'] += oh * ow * m.in_channels * k * m.out_channels // m.groups
+
+    def linear_hook(m, inp, out):
+        counter['macs'] += m.in_features * m.out_features
+
+    for m in model.modules():
+        if isinstance(m, nn.Conv2d):
+            handles.append(m.register_forward_hook(conv_hook))
+        elif isinstance(m, nn.Linear):
+            handles.append(m.register_forward_hook(linear_hook))
+
+    was_training = model.training
+    model.eval()
+    with torch.no_grad():
+        dummy = torch.zeros(*input_shape, device=device)
+        model(dummy)
+    for h in handles:
+        h.remove()
+    if was_training:
+        model.train()
+    return counter['macs']
 
 
 # ==================== 损失 + 回归归一化 ====================
@@ -274,8 +338,23 @@ def main():
     ap.add_argument('--batch_size', type=int, default=128)
     ap.add_argument('--lr', type=float, default=1e-3)
     ap.add_argument('--seed', type=int, default=42)
-    ap.add_argument('--resume', type=str, default='best_model_small.pt',
-                    help='v1 权重路径, 用于迁移初始化共享层 (不存在则跳过)')
+    ap.add_argument('--resume', type=str, default='',
+                    help='迁移初始化权重路径 (为空则从头训练)。'
+                         '注意: 旧默认值 best_model_small.pt 是 v1 权重, 已归档, 不再使用。')
+    ap.add_argument('--out', type=str, default='',
+                    help='输出权重文件名。默认会写死成 best_model_{model}_v2.pt, '
+                         '导致多次运行互相覆盖 (cascade 污染), 建议每次显式指定。')
+    ap.add_argument('--eval_only', action='store_true',
+                    help='只加载 --resume 权重评估测试集并打印混淆矩阵, 不训练、不保存。')
+    ap.add_argument('--sam', action='store_true',
+                    help='启用空间注意力 (CBAM-SAM), 与通道注意力 SE 串联, 用于消融对照。')
+    ap.add_argument('--freeze_backbone', action='store_true',
+                    help='冻结骨干 (block1~5 + pool1~4), 只训练分类头 / 回归头 / 中心频率头。'
+                         '迁移学习的标准抗过拟合手段: 可训练参数从 5.04M 降到约 0.33M (6.5%%)。')
+    ap.add_argument('--stratify', action='store_true',
+                    help='额外输出按 SNR / JSR 分档的准确率。对应定级检查报告承诺: '
+                         '"多种 SNR/JSR 条件下分类准确率 >= 90%%" 与 '
+                         '"分析极端 SNR (<= -5 dB) 条件下的模型鲁棒性"。')
     args = ap.parse_args()
 
     torch.manual_seed(args.seed)
@@ -311,10 +390,24 @@ def main():
     val_loader = DataLoader(val_ds, batch_size=args.batch_size, shuffle=False)
     test_loader = DataLoader(test_ds, batch_size=args.batch_size, shuffle=False)
 
-    model = create_se_cnn(variant=args.model).to(device)
-    print(f'模型 {args.model}: {model.get_num_params():,} 个参数')
+    model = create_se_cnn(variant=args.model, use_sam=args.sam).to(device)
+    n_params = model.get_num_params()
+    n_macs = count_flops(model, device=device)
+    print(f'模型 {args.model}: {n_params:,} 个参数, '
+          f'{n_macs / 1e6:.1f} MMACs ({n_macs / 1e9:.2f} GMACs)'
+          f'{" [+ 空间注意力 SAM]" if args.sam else ""}')
 
-    # 迁移初始化: 用 v1 权重加载共享层 (backbone/分类头/带宽扫频头)
+    # 冻结骨干 (抗过拟合): 只保留三个任务头可训练
+    if args.freeze_backbone:
+        head_prefixes = ('classifier', 'regressor_bw_sr', 'cf_conv')
+        for name, p in model.named_parameters():
+            if not name.startswith(head_prefixes):
+                p.requires_grad = False
+        n_trainable = sum(p.numel() for p in model.parameters() if p.requires_grad)
+        print(f'已冻结骨干: 可训练参数 {n_trainable:,} / {n_params:,} '
+              f'({n_trainable / n_params:.1%})')
+
+    # 迁移初始化: 用 --resume 权重加载共享层 (backbone/分类头/带宽扫频头)
     if args.resume and os.path.exists(args.resume):
         ckpt = torch.load(args.resume, map_location='cpu', weights_only=True)
         missing, unexpected = model.load_state_dict(ckpt, strict=False)
@@ -334,7 +427,9 @@ def main():
     print('回归归一化 mean=', normalizer.mean.tolist(), ' std=', normalizer.std.tolist())
 
     criterion = MultiTaskLoss(cls_weight=1.0, reg_weight=0.5, cf_weight=1.0)
-    optimizer = torch.optim.AdamW(model.parameters(), lr=args.lr, weight_decay=1e-4)
+    # 只把 requires_grad=True 的参数交给优化器 (配合 --freeze_backbone)
+    trainable = [p for p in model.parameters() if p.requires_grad]
+    optimizer = torch.optim.AdamW(trainable, lr=args.lr, weight_decay=1e-4)
     scheduler = lr_scheduler.ReduceLROnPlateau(optimizer, mode='min', factor=0.5,
                                                patience=10, threshold=1e-4)
 
@@ -363,24 +458,30 @@ def main():
             losses.append(loss['total'].item() * y.size(0))
         return sum(losses) / total, cls_correct / total
 
-    best_val = float('inf')
-    best_state = None
-    t0 = time.time()
-    for epoch in range(1, args.epochs + 1):
-        tr_loss, tr_acc = run_epoch(train_loader, train=True)
-        va_loss, va_acc = run_epoch(val_loader, train=False)
-        scheduler.step(va_loss)
-        if va_loss < best_val:
-            best_val = va_loss
-            best_state = copy.deepcopy(model.state_dict())
-        if epoch == 1 or epoch % 10 == 0 or epoch == args.epochs:
-            print(f'Epoch {epoch:3d}/{args.epochs} | train_loss {tr_loss:.4f} '
-                  f'acc {tr_acc:.4f} | val_loss {va_loss:.4f} acc {va_acc:.4f} '
-                  f'| {time.time()-t0:.0f}s')
-    print(f'训练完成, 总耗时 {time.time()-t0:.0f}s, 最佳验证 loss {best_val:.4f}')
+    if args.eval_only:
+        # 不训练, 直接用 --resume 加载进来的权重评估测试集
+        print('=== eval_only 模式: 跳过训练, 直接用当前权重评估 ===')
+        if not args.resume:
+            print('!!! 警告: eval_only 但未指定 --resume, 现在评估的是随机初始化权重')
+    else:
+        best_val = float('inf')
+        best_state = None
+        t0 = time.time()
+        for epoch in range(1, args.epochs + 1):
+            tr_loss, tr_acc = run_epoch(train_loader, train=True)
+            va_loss, va_acc = run_epoch(val_loader, train=False)
+            scheduler.step(va_loss)
+            if va_loss < best_val:
+                best_val = va_loss
+                best_state = copy.deepcopy(model.state_dict())
+            if epoch == 1 or epoch % 10 == 0 or epoch == args.epochs:
+                print(f'Epoch {epoch:3d}/{args.epochs} | train_loss {tr_loss:.4f} '
+                      f'acc {tr_acc:.4f} | val_loss {va_loss:.4f} acc {va_acc:.4f} '
+                      f'| {time.time()-t0:.0f}s')
+        print(f'训练完成, 总耗时 {time.time()-t0:.0f}s, 最佳验证 loss {best_val:.4f}')
+        model.load_state_dict(best_state)
 
     # === 测试集评估 ===
-    model.load_state_dict(best_state)
     model.eval()
     all_pred, all_true = [], []
     all_cf_pred, all_cf_true = [], []
@@ -424,9 +525,46 @@ def main():
     for i, pn in enumerate(pnames):
         print(f'  {pn}: MAE = {np.abs(rp[:, i] - rt[:, i]).mean():.3e}')
 
-    out_model = f'best_model_{args.model}_v2.pt'
-    torch.save(model.state_dict(), out_model)
-    print(f'模型已保存为 {out_model} (含回归归一化参数, 可在 JupyterLab 右侧下载)')
+    if args.stratify:
+        # 按 SNR / JSR 分档 —— 对应定级报告"多种 SNR/JSR 条件下准确率 >= 90%"
+        # 及"极端 SNR (<= -5 dB) 鲁棒性"两项承诺
+        snr_t = data['snr'].float()[torch.tensor(test_ds.indices)].numpy()
+        jsr_t = data['jsr'].float()[torch.tensor(test_ds.indices)].numpy()
+        hit = (pred == true)
+
+        def strat_report(title, values, edges, threshold=0.90):
+            print(f'=== 按 {title} 分档 (阈值 {threshold:.0%}) ===')
+            print(f'{"档位(dB)":<16}{"样本数":>8}{"准确率":>10}{"达标":>8}')
+            for lo, hi in zip(edges[:-1], edges[1:]):
+                m = (values >= lo) & (values < hi)
+                n = int(m.sum())
+                if n == 0:
+                    continue
+                a = float(hit[m].mean())
+                print(f'{f"[{lo:g}, {hi:g})":<16}{n:>8}{a:>10.4f}'
+                      f'{("是" if a >= threshold else "否"):>8}')
+
+        strat_report('SNR', snr_t, [-10, -5, 0, 5, 10, 15, 20, 25, 31])
+        strat_report('JSR', jsr_t, [-10, -5, 0, 5, 10, 15, 21])
+
+        low = snr_t <= -5
+        if low.sum() > 0:
+            print(f'=== 极端低 SNR (<= -5 dB) ===')
+            print(f'{"样本数":<16}{int(low.sum()):>8}'
+                  f'{float(hit[low].mean()):>10.4f}')
+            for i in range(7):
+                m = low & (true == i)
+                if m.sum() > 0:
+                    print(f'  {names[i]}: {float(hit[m].mean()):.4f} '
+                          f'(n={int(m.sum())})')
+
+    if not args.eval_only:
+        out_model = args.out if args.out else f'best_model_{args.model}_v2.pt'
+        torch.save(model.state_dict(), out_model)
+        print(f'模型已保存为 {out_model} (含回归归一化参数, 可在 JupyterLab 右侧下载)')
+        if not args.out:
+            print('!!! 警告: 未指定 --out, 写到了默认文件名, 下次运行会被覆盖 '
+                  '(这正是之前三 seed 互相污染的原因)。')
 
 
 if __name__ == '__main__':

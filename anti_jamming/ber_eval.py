@@ -50,30 +50,17 @@ from data_generation.interference_generator import (
     InterferenceGenerator, InterferenceParams,
 )
 from dataset import TransformSpectrogram
-from anti_jamming.notch_filter import frequency_notch
-from anti_jamming.ics_canceller import repeater_mitigate
-from anti_jamming.frft_mitigate import frft_mitigate
+from anti_jamming.strategy_router import mitigate, strategy_name
 from anti_jamming.demo_closed_loop import load_model, predict
 
 JAMMING_NAMES = ['多音', '窄带', '宽带', '扫频', '梳状', '直接转发', '调制转发']
 
 # 干扰类型 → 抗干扰手段 (目标②的策略决策层)
-#   默认手段 = 频域陷波; type 5 直接转发同频重叠 → 转发信道均衡抵消;
+# 路由逻辑已独立到 anti_jamming/strategy_router.py, 与 demo_closed_loop.py 共用,
+# 保证"演示脚本走的路径" = "主评估走的路径"。
+#   type 5 直接转发同频重叠 → 转发信道均衡抵消 (ICS)
 #   type 3 线性扫频扫过通信频段 → FRFT 域窄陷波
-REPEATER_TYPES = {5}
-SWEEP_TYPES = {3}
-
-
-def mitigate(rx, fs, type_id, cf_pred, bw_pred, sr_pred):
-    """按识别出的干扰类型选择抗干扰手段 (策略决策层的核心)。"""
-    if type_id in REPEATER_TYPES:
-        # 直接转发: 同频, 频域不可分 → 二径信道估计 + 稳定逆滤波抵消
-        # (RF 域多抽头延迟线结构, 置于 ADC 之前, 同时保护动态范围)
-        return repeater_mitigate(rx, fs)
-    if type_id in SWEEP_TYPES:
-        # 线性扫频: 扫过通信频段, 固定陷波压不住 → 匹配啁啾率的 FRFT 域窄陷波
-        return frft_mitigate(rx, fs, sr_pred, cf_pred, bw_pred)
-    return frequency_notch(rx, fs, cf_pred, bw_pred)
+#   其余 → 频域陷波
 
 
 def gen_ofdm_tx(gen: InterferenceGenerator):

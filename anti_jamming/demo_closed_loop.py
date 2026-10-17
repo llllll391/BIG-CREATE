@@ -1,11 +1,16 @@
 """
-真闭环演示 (目标②): 模型识别干扰 → 自动陷波 → 输出干净信号
+真闭环演示 (目标②): 模型识别干扰 → 按类型选手段抗干扰 → 输出干净信号
 
 与 demo.py 的区别:
   - demo.py 用"真实参数"(上帝视角) 陷波, 只证明陷波器本身有效;
   - 本脚本接入目标①训练的模型 (v2, 中心频率频点分类版), 由模型自动
-    识别干扰类型并回归出中心频率/带宽, 再用回归结果去陷波 —— 这才是
-    "识别 → 对抗"闭环。
+    识别干扰类型并回归出中心频率/带宽/扫频速率, 再由策略决策层按类型
+    选择手段 (type5→ICS / type3→FRFT / 其余→陷波) —— 这才是
+    "识别 → 决策 → 对抗"闭环。
+
+⚠️ 历史缺陷 (2026-10-17 修复): 本脚本原先只 import frequency_notch,
+7 类一律走陷波, 导致直接转发/扫频的抑制量是假的。现已改为与 ber_eval.py
+共用 anti_jamming/strategy_router.py 的 mitigate(), 演示路径 = 评估路径。
 
 依赖:
   - best_model_small_v2.pt (train_autodl.py v2 训练的权重, 放在项目根目录)
@@ -27,7 +32,7 @@ from dataset import TransformSpectrogram
 from data_generation.interference_generator import (
     InterferenceGenerator, InterferenceParams,
 )
-from anti_jamming.notch_filter import frequency_notch
+from anti_jamming.strategy_router import mitigate, strategy_name
 
 JAMMING_NAMES = ['多音', '窄带', '宽带', '扫频', '梳状', '直接转发', '调制转发']
 
@@ -88,9 +93,9 @@ def main():
     ]
 
     print(f'SNR={snr_db}dB, JSR={jsr_db}dB, 通信带宽≈{gen.comm_bandwidth/1e6:.1f}MHz')
-    print(f'{"真实类型":<8} {"预测类型":<8} {"真实cf(MHz)":>12} {"预测cf(MHz)":>12} '
+    print(f'{"真实类型":<8} {"预测类型":<8} {"手段":>6} {"真实cf(MHz)":>12} {"预测cf(MHz)":>12} '
           f'{"真实bw(MHz)":>12} {"预测bw(MHz)":>12} {"抑制量(dB)":>10}')
-    print('-' * 92)
+    print('-' * 99)
 
     for name, p in cases:
         p.jsr_db = jsr_db
@@ -101,11 +106,14 @@ def main():
         comm = sample['x_iq_clean'][0] + 1j * sample['x_iq_clean'][1]  # 干净通信
 
         # ① 模型识别 + 回归 (闭环第一步)
-        type_pred, cf_pred, bw_pred, _ = predict(model, transform, sample['x_iq'])
+        type_pred, cf_pred, bw_pred, sr_pred = predict(model, transform, sample['x_iq'])
 
-        # ② 用模型回归出的中心频率/带宽去陷波 (闭环第二步)
+        # ② 按识别结果选手段抗干扰 (闭环第二步)
+        #    type 5 直接转发 → ICS 抵消; type 3 扫频 → FRFT; 其余 → 频域陷波
+        #    与 ber_eval.py 共用 strategy_router.mitigate(), 保证演示路径 = 评估路径
         bw_use = float(np.clip(bw_pred, 0.5e6, 80e6))             # 防异常值
-        rx_after = frequency_notch(rx, fs, cf_pred, bw_use)
+        used = strategy_name(type_pred)
+        rx_after = mitigate(rx, fs, type_pred, cf_pred, bw_use, sr_pred)
 
         # ③ 评估抑制量
         jam_noise_before = rx - comm
@@ -114,7 +122,7 @@ def main():
         p_after = np.mean(np.abs(residual) ** 2)
         suppress_db = 10 * np.log10(p_before / max(p_after, 1e-12))
 
-        print(f'{name:<8} {JAMMING_NAMES[type_pred]:<8} '
+        print(f'{name:<8} {JAMMING_NAMES[type_pred]:<8} {used:>6} '
               f'{p.center_freq/1e6:>12.1f} {cf_pred/1e6:>12.1f} '
               f'{p.bandwidth/1e6:>12.1f} {bw_pred/1e6:>12.1f} '
               f'{suppress_db:>10.2f}')

@@ -6,8 +6,14 @@
 
 与文档承诺对照: BER评估初步结果 / 抗干扰方案设计 里承诺闭环 <10 ms。
 
+新增 GPU 批处理测量 (2026-10-17):
+    定级检查报告 (2026.6.21) 第三阶段白纸黑字承诺 **"推理时延 <1.2 ms/样本"**。
+    本脚本原版只用 CPU 单样本计时 (22.3 ms), 与承诺差 18 倍——但那个数没有反映
+    GPU 批处理的摊薄效应。加 --device / --batch 后可直接对照该指标。
+
 Usage:
-    python anti_jamming/measure_latency.py [--n 200]
+    python anti_jamming/measure_latency.py                          # CPU 单样本 (原行为)
+    python anti_jamming/measure_latency.py --device cuda --batch 32 # GPU 批处理摊薄
 """
 import argparse
 import os
@@ -49,6 +55,10 @@ def timeit(fn, n=200):
 def main():
     ap = argparse.ArgumentParser()
     ap.add_argument('--n', type=int, default=200, help='计时循环次数')
+    ap.add_argument('--device', type=str, default='cpu', choices=['cpu', 'cuda'],
+                    help='批处理计时所用设备')
+    ap.add_argument('--batch', type=int, default=1,
+                    help='批处理 batch 大小 (配合 --device cuda 使用)')
     args = ap.parse_args()
 
     fs, N = 100e6, 4096
@@ -87,6 +97,47 @@ def main():
     # ② 模型前向 (识别 + 回归, predict 含 STFT, 这里算模型纯前向)
     t_predict = timeit(lambda: predict(model, transform, x_iq_any), args.n)
     print(f'{"② 模型前向(含STFT)":<16} {t_predict:>10.3f}')
+
+    # ②b 批处理摊薄时延 —— 对照定级报告 "<1.2 ms/样本" 承诺
+    if args.device == 'cuda' or args.batch > 1:
+        dev = torch.device(args.device)
+        if dev.type == 'cuda' and not torch.cuda.is_available():
+            print('!! 未检测到 CUDA, 批处理计时退回 CPU')
+            dev = torch.device('cpu')
+        root = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+        m2 = create_se_cnn('small').to(dev)
+        m2.load_state_dict(torch.load(
+            os.path.join(root, 'best_model_small_v2.pt'),
+            map_location='cpu', weights_only=True))
+        m2.eval()
+        B = max(1, args.batch)
+        xb = torch.stack([
+            transform(torch.from_numpy(np.ascontiguousarray(x_iq_any)).float())
+            for _ in range(B)
+        ]).to(dev)
+
+        def fwd_batch():
+            with torch.no_grad():
+                m2(xb)
+            if dev.type == 'cuda':
+                torch.cuda.synchronize()
+
+        reps = max(20, args.n // 5)
+        t_batch = timeit(fwd_batch, reps)
+        per_fwd = t_batch / B
+        per_all = per_fwd + t_stft
+
+        print()
+        print(f'=== 批处理摊薄时延（设备 {dev.type}, batch={B}）===')
+        print(f'{"整批前向":<24} {t_batch:>10.3f} ms')
+        print(f'{"摊薄单样本(仅前向)":<24} {per_fwd:>10.3f} ms')
+        print(f'{"摊薄单样本(含CPU STFT)":<24} {per_all:>10.3f} ms')
+        print(f'{"定级报告目标":<24} {1.2:>10.3f} ms')
+        print(f'{"是否达标(含STFT)":<24} '
+              f'{("达标" if per_all < 1.2 else "未达标"):>10}')
+        print('注: STFT 仍在 CPU 上逐样本计算 (torchaudio 不可用时走 scipy 回退), '
+              '是摊薄后的主要残余开销。')
+        print()
 
     # ③④ 各手段 + 解调
     print()
