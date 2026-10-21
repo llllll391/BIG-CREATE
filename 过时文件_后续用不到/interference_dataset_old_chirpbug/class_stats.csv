@@ -1,8 +1,0 @@
-type,class,count
-0,多音干扰 (Multi-tone),1500
-1,窄带干扰 (Narrowband),1500
-2,宽带干扰 (Wideband),1500
-3,线性扫频干扰 (Linear Chirp),1500
-4,梳状谱干扰 (Comb Spectrum),1500
-5,直接转发干扰 (Direct Repeater),1500
-6,调制转发干扰 (Modulated Repeater),1500

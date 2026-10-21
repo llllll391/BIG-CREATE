@@ -1,0 +1,192 @@
+"""目标③ 主入口: 30 机集群复杂场景仿真。
+
+用法:
+    python cluster_sim/run_cluster.py --scheme L1 --router model --slots 10 --seed 0
+
+scheme: L1 单源基线 / L2 串行干扰消除 / L3 邻居共识 (L2/L3 见 sic.py/consensus.py)
+router: model 用模型预测类型(真实闭环) / oracle 用真实主干扰类型(策略上界)
+"""
+import argparse
+import os
+import sys
+
+import numpy as np
+import torch
+
+sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
+
+from data_generation.interference_generator import InterferenceGenerator
+from dataset import TransformSpectrogram
+from anti_jamming.demo_closed_loop import load_model, predict
+from anti_jamming.strategy_router import mitigate
+from anti_jamming.freq_hopping import freq_hopping_apply
+from anti_jamming.ber_eval import ofdm_demod, compute_ber, adc_saturate
+
+from cluster_sim.topology import build_topology
+from cluster_sim.channel import build_links
+from cluster_sim.scene import gen_one_link
+from cluster_sim.metrics import ClusterMetrics
+from cluster_sim.sic import sic_cancel
+
+
+def apply_mitigation(sample, route_type, cf_use, bw_use, sr_use, fs, t):
+    """按路由类型应用抗干扰手段 (type2 宽带走跳频, 其余走 strategy_router)。"""
+    if route_type == 2:
+        # 宽带 → 频率跳变(传输策略): 发射端上变频到干净子带, 接收端下变频+带选滤波
+        rx_after, _, _ = freq_hopping_apply(
+            sample['comm'], sample['jam'], sample['noise'], cf_use, bw_use, fs, t)
+        return rx_after
+    rx = sample['rx'][0] + 1j * sample['rx'][1]
+    return mitigate(rx, fs, route_type, cf_use, bw_use, sr_use)
+
+
+def main():
+    ap = argparse.ArgumentParser()
+    ap.add_argument('--scheme', choices=['L1', 'L2', 'L3'], default='L1')
+    ap.add_argument('--router', choices=['model', 'oracle'], default='model')
+    ap.add_argument('--slots', type=int, default=10, help='时隙数')
+    ap.add_argument('--seed', type=int, default=0)
+    ap.add_argument('--fullscale', type=float, default=3.0, help='ADC 满量程(<=0 关饱和)')
+    ap.add_argument('--plot', action='store_true', help='生成拓扑热图/识别率曲线图')
+    ap.add_argument('--max_sources', type=int, default=None,
+                    help='每链路最多叠加的干扰源数(覆盖 scheme 默认)')
+    args = ap.parse_args()
+
+    np.random.seed(args.seed)
+    torch.manual_seed(args.seed)
+
+    fs, N = 100e6, 4096
+    gen = InterferenceGenerator(sample_rate=fs, signal_length=N)
+    t = gen.t
+    transform = TransformSpectrogram(
+        device=torch.device('cpu'), n_fft=256, win_length=256,
+        hop_length=64, spec_mode='log_std')
+    model = load_model()
+
+    topo = build_topology(seed=args.seed)
+    links = build_links(topo, seed=args.seed + 1)
+
+    print(f'方案 = {args.scheme}, 路由 = {args.router}, 时隙 = {args.slots}, '
+          f'节点 = {len(topo["nodes"])}, 干扰源 = {len(topo["jammer_types"])}')
+
+    max_sources = (args.max_sources if args.max_sources is not None
+                   else (1 if args.scheme == 'L1' else None))
+    metrics = ClusterMetrics()
+    node_jsr = {}   # node_idx -> 最强源 JSR (拓扑热图用)
+
+    for slot in range(args.slots):
+        for link in links:
+            s = gen_one_link(gen, link, topo,
+                             seed=args.seed * 100000 + slot * 1000 + link['node_idx'],
+                             max_sources=max_sources)
+
+            # ① 识别 (模型预测类型 + 回归参数)
+            type_pred, cf_pred, bw_pred, sr_pred = predict(model, transform, s['rx'])
+            bw_pred = float(np.clip(bw_pred, 0.5e6, 80e6))
+
+            # ② 路由: 类型用 oracle 真值 或 模型预测; 参数用对应口径
+            if args.router == 'oracle':
+                route_type = s['dominant_type']
+                cf_use, bw_use, sr_use = s['dominant_cf'], s['dominant_bw'], s['dominant_sr']
+            else:
+                route_type = type_pred
+                cf_use, bw_use, sr_use = cf_pred, bw_pred, sr_pred
+
+            if args.scheme == 'L2':
+                # 串行干扰消除 (模型迭代识别+减源); oracle 的"按真值顺序减"暂未实现
+                rx_complex = s['rx'][0] + 1j * s['rx'][1]
+                rx_after, _ = sic_cancel(rx_complex, model, transform, fs)
+            else:
+                rx_after = apply_mitigation(s, route_type, cf_use, bw_use, sr_use, fs, t)
+
+            # ③ 解调 + BER
+            rx = s['rx'][0] + 1j * s['rx'][1]
+            comm = s['comm']
+            act_idx, n_syms = s['ofdm_active_idx'], s['n_symbols']
+
+            ber_no = compute_ber(s['tx_syms'],
+                                 ofdm_demod(adc_saturate(rx, args.fullscale), gen, act_idx, n_syms))[0]
+            ber_anti = compute_ber(s['tx_syms'],
+                                   ofdm_demod(adc_saturate(rx_after, args.fullscale), gen, act_idx, n_syms))[0]
+            ber_clean = compute_ber(s['tx_syms'],
+                                    ofdm_demod(adc_saturate(comm + s['noise'], args.fullscale), gen, act_idx, n_syms))[0]
+            total = s['tx_syms'].size * 2
+
+            # ④ SIR 改善
+            p_before = np.mean(np.abs(rx - comm) ** 2)
+            p_after = np.mean(np.abs(rx_after - comm) ** 2)
+            sir = 10 * np.log10(p_before / max(p_after, 1e-12))
+
+            jsr_strong = float(s['jsr_db'][s['active_idx'][0]]) if len(s['active_idx']) > 0 else -99.0
+            n_sources = len(s['active_idx'])
+            node_jsr[link['node_idx']] = jsr_strong
+            metrics.record(type_pred, s['dominant_type'], link['node_idx'],
+                           jsr_strong, n_sources,
+                           ber_no / total, ber_anti / total, ber_clean / total, sir)
+
+    print()
+    for k, v in metrics.summary().items():
+        if isinstance(v, float):
+            print(f'  {k:<20} {v:>12.4f}' if 'BER' in k or '率' in k or '准确' in k
+                  else f'  {k:<20} {v:>12.2f}')
+        else:
+            print(f'  {k:<20} {v:>12}')
+
+    if args.plot:
+        plot_figures(topo, node_jsr, metrics)
+
+
+def plot_figures(topo, node_jsr, metrics):
+    """生成方案 §十 的三张图: 拓扑热图 / 识别率 vs JSR / 识别率 vs 源数。"""
+    import matplotlib
+    matplotlib.use('Agg')
+    import matplotlib.pyplot as plt
+    plt.rcParams['font.sans-serif'] = ['Microsoft YaHei', 'SimHei']
+    plt.rcParams['axes.unicode_minus'] = False
+    outdir = os.path.join(os.path.dirname(os.path.abspath(__file__)), 'figs')
+    os.makedirs(outdir, exist_ok=True)
+
+    # 图1: 30 机拓扑 + 干扰场热图 (颜色 = 该节点最强源 JSR)
+    nodes = topo['nodes']
+    jsr_vals = [node_jsr.get(i, -99.0) for i in range(len(nodes))]
+    plt.figure(figsize=(6.2, 5))
+    sc = plt.scatter(nodes[:, 0], nodes[:, 1], c=jsr_vals, cmap='Reds',
+                     s=90, edgecolors='k', vmin=-10, vmax=30)
+    for h in topo['heads']:
+        plt.scatter(nodes[h, 0], nodes[h, 1], marker='*', c='blue', s=260,
+                    zorder=3, label='簇首' if h == topo['heads'][0] else '')
+    plt.colorbar(sc, label='最强源 JSR (dB)')
+    plt.xlabel('x (m)'); plt.ylabel('y (m)')
+    plt.title('30 机拓扑 + 干扰场 (颜色=节点 JSR, ★=簇首)')
+    plt.legend()
+    plt.savefig(os.path.join(outdir, 'topology_jsr.png'), dpi=150, bbox_inches='tight')
+    plt.close()
+
+    # 图2: 识别准确率 vs JSR
+    c, a, _ = metrics.accuracy_by_jsr()
+    plt.figure(figsize=(6.2, 4.2))
+    plt.plot(c, a, 'o-', label='识别准确率')
+    plt.axhline(0.9, ls='--', c='gray', label='90% 线')
+    plt.xlabel('最强源 JSR (dB)'); plt.ylabel('识别准确率')
+    plt.title('识别准确率 vs JSR')
+    plt.ylim(0, 1.05); plt.legend()
+    plt.savefig(os.path.join(outdir, 'acc_vs_jsr.png'), dpi=150, bbox_inches='tight')
+    plt.close()
+
+    # 图3: 识别准确率 vs 活跃源数
+    ns, a2, _ = metrics.accuracy_by_nsources()
+    plt.figure(figsize=(5.2, 4.2))
+    plt.bar([str(int(x)) for x in ns], a2, color='steelblue')
+    plt.xlabel('活跃干扰源数'); plt.ylabel('识别准确率')
+    plt.title('识别准确率 vs 干扰源数')
+    plt.ylim(0, 1.05)
+    for i, v in enumerate(a2):
+        plt.text(i, v + 0.02, f'{v:.2f}', ha='center')
+    plt.savefig(os.path.join(outdir, 'acc_vs_nsources.png'), dpi=150, bbox_inches='tight')
+    plt.close()
+
+    print(f'图已保存到 {outdir}/')
+
+
+if __name__ == '__main__':
+    main()

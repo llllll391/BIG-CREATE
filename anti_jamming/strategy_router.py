@@ -18,7 +18,7 @@ type   干扰                          手段
 =====  ============================  ==========================
 0      多音       带外离散谱线        频域陷波
 1      窄带       带外小块            频域陷波
-2      宽带       横跨通信带           频域陷波（无效，物理边界）
+2      宽带       横跨通信带           频率跳变（选干净子带，传输策略，见 freq_hopping.py）
 3      扫频       扫过通信频段         FRFT 域窄陷波
 4      梳状       带外等间隔谱线       频域陷波
 5      直接转发    与通信同频重叠       二径信道均衡抵消（ICS）
@@ -38,7 +38,7 @@ REPEATER_TYPES = {5}
 SWEEP_TYPES = {3}
 
 STRATEGY_NAMES = {
-    0: '陷波', 1: '陷波', 2: '陷波',
+    0: '陷波', 1: '陷波', 2: '跳频',
     3: 'FRFT', 4: '陷波',
     5: 'ICS',  6: '陷波',
 }
@@ -75,4 +75,8 @@ def mitigate(rx, fs, type_id, cf_pred, bw_pred, sr_pred):
     if type_id in SWEEP_TYPES:
         # 线性扫频: 扫过通信频段, 固定陷波压不住 → 匹配啁啾率的 FRFT 域窄陷波
         return frft_mitigate(rx, fs, sr_pred, cf_pred, bw_pred)
+    # type 2 宽带: 陷波无效(物理边界)。其真正手段是频率跳变(传输策略),
+    # 收发双方在干净子带跳变, 无法在"接收端后处理"这一层完成 ——
+    # 由 anti_jamming/freq_hopping.py 在 ber_eval.py 的链路层实现(见那里),
+    # 这里对 type 2 仍回落到陷波, 仅作接口兜底。
     return frequency_notch(rx, fs, cf_pred, bw_pred)

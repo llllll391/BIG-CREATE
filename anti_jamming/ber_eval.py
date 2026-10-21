@@ -51,6 +51,7 @@ from data_generation.interference_generator import (
 )
 from dataset import TransformSpectrogram
 from anti_jamming.strategy_router import mitigate, strategy_name
+from anti_jamming.freq_hopping import freq_hopping_apply
 from anti_jamming.demo_closed_loop import load_model, predict
 
 JAMMING_NAMES = ['多音', '窄带', '宽带', '扫频', '梳状', '直接转发', '调制转发']
@@ -60,7 +61,10 @@ JAMMING_NAMES = ['多音', '窄带', '宽带', '扫频', '梳状', '直接转发
 # 保证"演示脚本走的路径" = "主评估走的路径"。
 #   type 5 直接转发同频重叠 → 转发信道均衡抵消 (ICS)
 #   type 3 线性扫频扫过通信频段 → FRFT 域窄陷波
+#   type 2 宽带横跨通信带   → 频率跳变 (传输策略, 收发双方跳干净子带, 见 freq_hopping.py)
 #   其余 → 频域陷波
+# 注意: type 2 跳频是"传输策略", 不是接收端后处理, 故在本脚本的发射端/接收端
+# 单独实现 (见下方 route_type == 2 分支), 而非走 strategy_router.mitigate()。
 
 
 def gen_ofdm_tx(gen: InterferenceGenerator):
@@ -223,7 +227,18 @@ def main():
             hit += int(type_pred == p.jamming_type)
             route_type = p.jamming_type if args.router == 'oracle' else type_pred
             bw_use = float(np.clip(bw_pred, 0.5e6, 80e6))
-            rx_after = mitigate(rx, fs, route_type, cf_pred, bw_use, sr_pred)
+
+            if route_type == 2:
+                # 宽带 → 频率跳变 (传输策略): 发射端上变频到干净子带,
+                # 接收端下变频 + 带选滤波, 把带外宽带干扰拒之 ADC 之前。
+                # oracle 路由用真实干扰位置选干净子带(策略上界), model 用模型回归值。
+                cf_hop = p.center_freq if args.router == 'oracle' else cf_pred
+                bw_hop = p.bandwidth if args.router == 'oracle' else bw_use
+                rx_after, _, _ = freq_hopping_apply(
+                    comm, jam, noise, cf_hop, bw_hop, fs, gen.t)
+            else:
+                rx_after = mitigate(rx, fs, route_type, cf_pred, bw_use, sr_pred)
+
             rx_syms = ofdm_demod(adc_saturate(rx_after, args.fullscale), gen, active_idx, n_syms)
             e, _ = compute_ber(tx_syms, rx_syms)
             err_anti += e

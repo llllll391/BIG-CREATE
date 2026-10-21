@@ -33,6 +33,7 @@ from data_generation.interference_generator import (
     InterferenceGenerator, InterferenceParams,
 )
 from anti_jamming.strategy_router import mitigate, strategy_name
+from anti_jamming.freq_hopping import choose_clean_band
 
 JAMMING_NAMES = ['多音', '窄带', '宽带', '扫频', '梳状', '直接转发', '调制转发']
 
@@ -109,10 +110,22 @@ def main():
         type_pred, cf_pred, bw_pred, sr_pred = predict(model, transform, sample['x_iq'])
 
         # ② 按识别结果选手段抗干扰 (闭环第二步)
-        #    type 5 直接转发 → ICS 抵消; type 3 扫频 → FRFT; 其余 → 频域陷波
-        #    与 ber_eval.py 共用 strategy_router.mitigate(), 保证演示路径 = 评估路径
+        #    type 5 直接转发 → ICS 抵消; type 3 扫频 → FRFT; type 2 宽带 → 跳频;
+        #    其余 → 频域陷波。与 ber_eval.py 共用 strategy_router.mitigate()。
         bw_use = float(np.clip(bw_pred, 0.5e6, 80e6))             # 防异常值
         used = strategy_name(type_pred)
+
+        if type_pred == 2:
+            # 宽带 → 频率跳变(传输策略): 收发双方跳到干净子带, 没有"抑制量 dB"
+            # 概念, 收益体现在 BER (见 ber_eval.py / freq_hopping._demo)。
+            # 这里只展示按模型估计选出的干净子带。
+            f_hop, _ = choose_clean_band(cf_pred, bw_use, fs)
+            print(f'{name:<8} {JAMMING_NAMES[type_pred]:<8} {used:>6} '
+                  f'{p.center_freq/1e6:>12.1f} {cf_pred/1e6:>12.1f} '
+                  f'{p.bandwidth/1e6:>12.1f} {bw_pred/1e6:>12.1f} '
+                  f'跳至{f_hop/1e6:+.0f}MHz')
+            continue
+
         rx_after = mitigate(rx, fs, type_pred, cf_pred, bw_use, sr_pred)
 
         # ③ 评估抑制量
