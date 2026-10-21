@@ -285,21 +285,101 @@ class RegressionNormalizer:
 
 
 class MultiTaskLoss(nn.Module):
-    def __init__(self, cls_weight=1.0, reg_weight=0.5, cf_weight=1.0):
+    """多任务损失。
+
+    multi_label=True 时分类头走 BCEWithLogits（7 个独立 sigmoid，一样本可多类为正），
+    否则走原来的 CrossEntropy（单标签）。回归头可选 MSE / SmoothL1。
+    """
+    def __init__(self, cls_weight=1.0, reg_weight=0.5, cf_weight=1.0,
+                 multi_label=False, reg_loss='mse'):
         super().__init__()
         self.cls_weight = cls_weight
         self.reg_weight = reg_weight
         self.cf_weight = cf_weight
-        self.cls_criterion = nn.CrossEntropyLoss()
-        self.reg_criterion = nn.MSELoss()
+        self.multi_label = multi_label
+        self.cls_criterion = (nn.BCEWithLogitsLoss() if multi_label
+                              else nn.CrossEntropyLoss())
+        self.reg_criterion = (nn.SmoothL1Loss() if reg_loss == 'smoothl1'
+                              else nn.MSELoss())
         self.cf_criterion = nn.CrossEntropyLoss()
 
     def forward(self, outputs, targets):
-        cls_loss = self.cls_criterion(outputs['class_logits'], targets['type_label'])
+        if self.multi_label:
+            cls_loss = self.cls_criterion(
+                outputs['class_logits'], targets['multi_label'])
+        else:
+            cls_loss = self.cls_criterion(
+                outputs['class_logits'], targets['type_label'])
         reg_loss = self.reg_criterion(outputs['reg_params'], targets['reg_targets'])
         cf_loss = self.cf_criterion(outputs['cf_logits'], targets['cf_bin'])
         total = self.cls_weight * cls_loss + self.reg_weight * reg_loss + self.cf_weight * cf_loss
         return {'total': total, 'cls': cls_loss, 'reg': reg_loss, 'cf': cf_loss}
+
+
+# ==================== 多标签评估 ====================
+
+def search_thresholds(logits, ml_true, n_classes=7, n_grid=99):
+    """在验证集上为每一类扫阈值, 使该类 F1 最大 (袁雪刚 2026 的做法)。
+
+    logits / ml_true : (N, 7) 的 logits 与 0/1 标签 (numpy)
+    Returns
+    -------
+    thr : np.ndarray (7,)  每类的判决阈值 (作用在 sigmoid 概率上)
+    """
+    prob = 1.0 / (1.0 + np.exp(-logits))
+    thr = np.full(n_classes, 0.5, dtype=np.float32)
+    grid = np.linspace(0.01, 0.99, n_grid)
+    for k in range(n_classes):
+        y = ml_true[:, k]
+        if y.sum() == 0 or y.sum() == len(y):
+            continue                       # 全正/全负, 阈值无意义
+        best_f1, best_t = -1.0, 0.5
+        for t in grid:
+            pred = (prob[:, k] >= t).astype(np.float32)
+            tp = float(((pred == 1) & (y == 1)).sum())
+            fp = float(((pred == 1) & (y == 0)).sum())
+            fn = float(((pred == 0) & (y == 1)).sum())
+            prec = tp / (tp + fp) if (tp + fp) > 0 else 0.0
+            rec = tp / (tp + fn) if (tp + fn) > 0 else 0.0
+            f1 = 2 * prec * rec / (prec + rec) if (prec + rec) > 0 else 0.0
+            if f1 > best_f1:
+                best_f1, best_t = f1, t
+        thr[k] = best_t
+    return thr
+
+
+def multilabel_f1(logits, ml_true, thr):
+    """按给定每类阈值计算 macro-F1 与子集准确率。"""
+    prob = 1.0 / (1.0 + np.exp(-logits))
+    pred = (prob >= thr[None, :]).astype(np.float32)
+    f1s = []
+    for k in range(ml_true.shape[1]):
+        y = ml_true[:, k]
+        if y.sum() == 0:
+            continue
+        tp = float(((pred[:, k] == 1) & (y == 1)).sum())
+        fp = float(((pred[:, k] == 1) & (y == 0)).sum())
+        fn = float(((pred[:, k] == 0) & (y == 1)).sum())
+        prec = tp / (tp + fp) if (tp + fp) > 0 else 0.0
+        rec = tp / (tp + fn) if (tp + fn) > 0 else 0.0
+        f1s.append(2 * prec * rec / (prec + rec) if (prec + rec) > 0 else 0.0)
+    subset = float(np.mean(np.all(pred == ml_true, axis=1)))
+    return (float(np.mean(f1s)) if f1s else 0.0), subset
+
+
+def collect_logits(model, loader, device):
+    """跑一遍 loader, 收集 (logits, multi_label, n_sources)。"""
+    model.eval()
+    outs, mls, nss = [], [], []
+    with torch.no_grad():
+        for batch in loader:
+            s = batch[0].to(device)
+            out = model(s)
+            outs.append(out['class_logits'].cpu().numpy())
+            mls.append(batch[5].numpy())
+            nss.append(batch[6].numpy() if len(batch) > 6
+                       else np.zeros(len(s), dtype=np.int64))
+    return (np.concatenate(outs), np.concatenate(mls), np.concatenate(nss))
 
 
 def cf_bin_labels(model, cf_true):
@@ -355,6 +435,18 @@ def main():
                     help='额外输出按 SNR / JSR 分档的准确率。对应定级检查报告承诺: '
                          '"多种 SNR/JSR 条件下分类准确率 >= 90%%" 与 '
                          '"分析极端 SNR (<= -5 dB) 条件下的模型鲁棒性"。')
+    # === 多源 / 多标签（目标③）===
+    ap.add_argument('--multi_label', action='store_true',
+                    help='分类头走 BCEWithLogits (7 个独立 sigmoid), 用于多源叠加样本。'
+                         '此时 data["type"] 必须是"最强源"类别, 故打印的准确率即"最强源识别率"。')
+    ap.add_argument('--reg_loss', choices=['mse', 'smoothl1'], default='mse',
+                    help='回归头损失。默认 mse 以复现单源基线; 多源建议 smoothl1 '
+                         '(扫频速率数值达 1e11, 平方误差易被异常值主导)。')
+    ap.add_argument('--cls_weight', type=float, default=1.0)
+    ap.add_argument('--reg_weight', type=float, default=0.5)
+    ap.add_argument('--cf_weight', type=float, default=1.0,
+                    help='多任务损失权重。CE→BCE / MSE→SmoothL1 之后旧权重不再适用, '
+                         '用这三个参数重扫。')
     args = ap.parse_args()
 
     torch.manual_seed(args.seed)
@@ -377,10 +469,20 @@ def main():
     N = spec.shape[0]
     print(f'已加载 {N} 个样本, 频谱形状 {tuple(spec.shape)}')
 
+    # 多标签: 文件里有就用; 没有就由单标签 one-hot 出来, 保证老 specs.pt 也能跑
+    if 'multi_label' in data:
+        ml = data['multi_label'].float()
+        print(f'多标签数据: 平均 {ml.sum(1).mean():.2f} 个干扰源/样本')
+    else:
+        ml = nn.functional.one_hot(y_type, num_classes=7).float()
+        print('单标签数据: multi_label 由类别 one-hot 得到')
+    n_src = (data['n_sources'].long() if 'n_sources' in data
+             else torch.ones(N, dtype=torch.long))
+
     n_test = int(N * 0.2)
     n_val = int(N * 0.1)
     n_train = N - n_val - n_test
-    ds = TensorDataset(spec, y_type, bw, cf, sr)
+    ds = TensorDataset(spec, y_type, bw, cf, sr, ml, n_src)
     train_ds, val_ds, test_ds = random_split(
         ds, [n_train, n_val, n_test],
         generator=torch.Generator().manual_seed(args.seed))
@@ -426,7 +528,12 @@ def main():
     model.reg_std.copy_(normalizer.std)
     print('回归归一化 mean=', normalizer.mean.tolist(), ' std=', normalizer.std.tolist())
 
-    criterion = MultiTaskLoss(cls_weight=1.0, reg_weight=0.5, cf_weight=1.0)
+    criterion = MultiTaskLoss(cls_weight=args.cls_weight, reg_weight=args.reg_weight,
+                              cf_weight=args.cf_weight, multi_label=args.multi_label,
+                              reg_loss=args.reg_loss)
+    print(f'损失: cls={args.cls_weight} reg={args.reg_weight} cf={args.cf_weight} '
+          f'| 分类={"BCE(多标签)" if args.multi_label else "CE(单标签)"} '
+          f'| 回归={"SmoothL1" if args.reg_loss == "smoothl1" else "MSE"}')
     # 只把 requires_grad=True 的参数交给优化器 (配合 --freeze_backbone)
     trainable = [p for p in model.parameters() if p.requires_grad]
     optimizer = torch.optim.AdamW(trainable, lr=args.lr, weight_decay=1e-4)
@@ -440,20 +547,23 @@ def main():
             model.eval()
         total = cls_correct = 0
         losses = []
-        for s, y, b, c, r in loader:
+        for s, y, b, c, r, m, ns in loader:
             s = s.to(device)
             y = y.to(device)
             c = c.to(device)
+            m = m.to(device)
             reg_t = normalizer.normalize(torch.stack([b, r], dim=1).to(device))
             cf_bin = cf_bin_labels(model, c)
             if train:
                 optimizer.zero_grad()
             out = model(s)
-            loss = criterion(out, {'type_label': y, 'reg_targets': reg_t, 'cf_bin': cf_bin})
+            loss = criterion(out, {'type_label': y, 'reg_targets': reg_t,
+                                   'cf_bin': cf_bin, 'multi_label': m})
             if train:
                 loss['total'].backward()
                 optimizer.step()
             total += y.size(0)
+            # 多标签模式下 y = 最强源类别, 所以这个准确率就是"最强源识别率"
             cls_correct += (out['class_logits'].argmax(1) == y).sum().item()
             losses.append(loss['total'].item() * y.size(0))
         return sum(losses) / total, cls_correct / total
@@ -486,8 +596,9 @@ def main():
     all_pred, all_true = [], []
     all_cf_pred, all_cf_true = [], []
     all_rp, all_rt = [], []
+    all_ml, all_ns, all_logits = [], [], []
     with torch.no_grad():
-        for s, y, b, c, r in test_loader:
+        for s, y, b, c, r, m, ns in test_loader:
             s = s.to(device)
             y = y.to(device)
             c = c.to(device)
@@ -499,8 +610,14 @@ def main():
             all_cf_true.append(c.cpu())
             all_rp.append(normalizer.denormalize(out['reg_params'].cpu()))
             all_rt.append(normalizer.denormalize(reg_t.cpu()))
+            all_ml.append(m.cpu())
+            all_ns.append(ns.cpu())
+            all_logits.append(out['class_logits'].cpu())
     pred = torch.cat(all_pred).numpy()
     true = torch.cat(all_true).numpy()
+    ml_true = torch.cat(all_ml).numpy()
+    ns_true = torch.cat(all_ns).numpy()
+    logits_te = torch.cat(all_logits).numpy()
     cf_pred = torch.cat(all_cf_pred).numpy()
     cf_true = torch.cat(all_cf_true).numpy()
     rp = torch.cat(all_rp).numpy()
@@ -509,6 +626,27 @@ def main():
     acc = float((pred == true).mean())
     bal = balanced_accuracy(true, pred, 7)
     cm = build_confusion_matrix(true, pred, 7)
+
+    # === 主指标: 最强源识别率, 按源数分档 (方案 §1.3 硬规矩 1: 不许只报单源) ===
+    print('=== 最强源识别率 按源数分档 (主指标) ===')
+    for k in sorted(set(ns_true.tolist())):
+        sel = ns_true == k
+        if sel.sum() == 0:
+            continue
+        a = float((pred[sel] == true[sel]).mean())
+        print(f'  {k} 源: {a:.4f}   (n={int(sel.sum())})')
+
+    # === 辅助指标: 多标签 macro-F1 (阈值在验证集上按每类 F1 最大搜索) ===
+    if args.multi_label:
+        v_logits, v_ml, _ = collect_logits(model, val_loader, device)
+        thr = search_thresholds(v_logits, v_ml)
+        f1_te, sub_te = multilabel_f1(logits_te, ml_true, thr)
+        f1_va, _ = multilabel_f1(v_logits, v_ml, thr)
+        print('=== 多标签辅助指标 ===')
+        print(f'  每类阈值      {np.round(thr, 2).tolist()}')
+        print(f'  测试 macro-F1 {f1_te:.4f} | 子集准确率 {sub_te:.4f}'
+              f'   (验证 macro-F1 {f1_va:.4f})')
+
     names = ['多音', '窄带', '宽带', '扫频', '梳状', '直接转发', '调制转发']
     print(f'=== 测试集分类: 总体准确率 {acc:.4f}, 平衡准确率 {bal:.4f} ===')
     print('混淆矩阵 (行=真实, 列=预测):')
