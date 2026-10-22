@@ -44,6 +44,8 @@ def main():
     ap = argparse.ArgumentParser()
     ap.add_argument('--scheme', choices=['L1', 'L2', 'L3'], default='L1')
     ap.add_argument('--router', choices=['model', 'oracle'], default='model')
+    ap.add_argument('--model', default='best_model_small_v2.pt',
+                    help='识别模型权重; 多源场景建议 m123_ce.pt (CE 主导源重训)')
     ap.add_argument('--slots', type=int, default=10, help='时隙数')
     ap.add_argument('--seed', type=int, default=0)
     ap.add_argument('--fullscale', type=float, default=3.0, help='ADC 满量程(<=0 关饱和)')
@@ -61,7 +63,7 @@ def main():
     transform = TransformSpectrogram(
         device=torch.device('cpu'), n_fft=256, win_length=256,
         hop_length=64, spec_mode='log_std')
-    model = load_model()
+    model = load_model(args.model)
 
     topo = build_topology(seed=args.seed)
     links = build_links(topo, seed=args.seed + 1)
@@ -131,6 +133,10 @@ def main():
                   else f'  {k:<20} {v:>12.2f}')
         else:
             print(f'  {k:<20} {v:>12}')
+
+    # 三档门验收 (方案 §1.2): 识别门 / 生效门 / 可用门
+    overall, rep = metrics.gates_report()
+    metrics.print_gates(rep, overall)
 
     if args.plot:
         plot_figures(topo, node_jsr, metrics)

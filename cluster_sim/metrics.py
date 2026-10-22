@@ -8,6 +8,16 @@ import numpy as np
 OUTAGE_BER = 1e-3   # 链路中断判据: BER > 1e-3
 JSR_BINS = [-10, -5, 0, 5, 10, 15, 20, 25, 30]   # 识别率 vs JSR 分档
 
+# 三档门参数 (方案 §1.2, 队长 10-22 拍板 v3)
+GATE_ACC = 0.90      # 识别门: 最强源识别率 >= 90%, 1/2/3 源每档分别判定
+GATE_OUTAGE = 0.20   # 可用门: 抗干扰后链路中断率 <= 20%
+# 生效门 (v3 绝对口径): 压掉最强源后该链路 BER <= 1e-3。
+# 原相对口径 "SIR>=10dB" 已弃用 —— 多源下相对 SIR 物理封顶 10·lg(n/(n-1))
+# (2源3.0dB/3源1.8dB), oracle 实测中位仅 3.89dB, 详见方案 §1.5/§2.2e。
+# 判定按队长字面口径执行: 抗干扰后达标(BER<=1e-3)的链路占比须为 100%。
+# 若后续想放宽为比例门槛 (如 >=80%), 只需改 GATE_REACH_MIN。
+GATE_REACH_MIN = 1.0
+
 
 class ClusterMetrics:
     """累积 30 链路 × 多时隙的结果, 输出集群级汇总指标与分层曲线数据。"""
@@ -87,3 +97,95 @@ class ClusterMetrics:
         accs = [float(np.mean(correct[ns == k])) for k in uniq]
         counts = [int(np.sum(ns == k)) for k in uniq]
         return np.asarray(uniq), np.asarray(accs), np.asarray(counts)
+
+    # ---------------- 三档门验收 (方案 §1.2) ----------------
+
+    def gates_report(self):
+        """三档门验收。三档同时过才算"抗干扰成功"。
+
+        识别门: 最强源识别率 >= 90%, 1/2/3 源分档报、每档都要过
+                (队长原话: 不许只报单源 0.9933)。
+        生效门 (v3 绝对口径): 对最强源施加手段后, 该链路 BER <= 1e-3,
+                与同场景"无抗干扰"基线比。判定 = 抗干扰后达标链路占比
+                达到 GATE_REACH_MIN (默认 100%, 队长字面口径)。
+                同时报"救活率"(基线中断链路里被恢复的比例)与 SIR (辅助记录)。
+        可用门: 抗干扰后链路中断率 (BER>1e-3) <= 20%。
+
+        返回 (overall_pass: bool, report: dict)。样本数为 0 时返回 (False, {})。
+        """
+        pred = np.asarray(self.pred)
+        n = len(pred)
+        if n == 0:
+            return False, {}
+        ns = np.asarray(self.n_sources)
+        correct = pred[:, 0] == pred[:, 1]
+        sir = np.asarray(self.sir_db, dtype=float)
+        ber_anti = np.asarray(self.ber_anti, dtype=float)
+        ber_no = np.asarray(self.ber_no, dtype=float)
+
+        # 识别门: 按源数分档, 每档 >= 90%
+        tiers = {}
+        gate1 = True
+        for k in sorted(set(int(x) for x in ns)):
+            m = ns == k
+            acc = float(np.mean(correct[m]))
+            ok = acc >= GATE_ACC
+            tiers[k] = {'acc': acc, 'n': int(m.sum()), 'pass': ok}
+            if not ok:
+                gate1 = False
+
+        # 生效门 (v3 绝对口径): 抗干扰后 BER<=1e-3, 对比无抗干扰基线
+        ber_ok = ber_anti <= OUTAGE_BER              # 抗干扰后该链路达标
+        base_out = ber_no > OUTAGE_BER               # 基线中断的链路
+        reach = float(np.mean(ber_ok))               # 抗干扰后达标率
+        n_base = int(base_out.sum())
+        revive = float(np.mean(ber_ok[base_out])) if n_base else 1.0
+        gate2 = reach >= GATE_REACH_MIN
+
+        # 可用门: 抗干扰后中断率 <= 20%
+        outage_anti = float(np.mean(ber_anti > OUTAGE_BER))
+        outage_no = float(np.mean(ber_no > OUTAGE_BER))
+        gate3 = outage_anti <= GATE_OUTAGE
+
+        overall = bool(gate1 and gate2 and gate3)
+        report = {
+            'tiers': tiers, 'gate1': gate1,
+            'gate2_stats': {'reach': reach, 'revive': revive, 'n_base': n_base},
+            'gate2': gate2,
+            'sir': {'median': float(np.median(sir)),
+                    'mean': float(np.mean(sir))},   # 辅助记录, 不判门
+            'outage': {'anti': outage_anti, 'no': outage_no},
+            'gate3': gate3,
+            'n': n,
+        }
+        return overall, report
+
+    @staticmethod
+    def print_gates(report, overall):
+        """按方案 §1.2 的报告纪律打印三档门结果。"""
+        if not report:
+            return
+        W = 56
+        print('\n' + '=' * W)
+        print('三档门验收 (方案 §1.2: 三档同时过才算成功)')
+        print('=' * W)
+        print(f"[识别门] 最强源识别率 >= {GATE_ACC:.0%}, 按源数分档 (每档都要过):")
+        for k, v in report['tiers'].items():
+            print(f"    {k}源: {v['acc']:.4f} (n={v['n']})"
+                  f"   {'过' if v['pass'] else '不过'}")
+        print(f"    -> 识别门: {'过' if report['gate1'] else '未过'}")
+        g = report['gate2_stats']
+        s = report['sir']
+        print(f"[生效门] 压掉最强源后链路 BER<={OUTAGE_BER:g} (绝对口径, v3):")
+        print(f"    抗干扰后达标率 {g['reach']:.2%}"
+              f" / 基线中断链路救活率 {g['revive']:.2%} (基线中断 {g['n_base']} 条)")
+        print(f"    SIR 改善 (辅助记录): 中位 {s['median']:6.2f} dB / 平均 {s['mean']:6.2f} dB")
+        print(f"    (判定口径 = 达标率 100%, 队长字面口径; 放宽为比例改 GATE_REACH_MIN)")
+        print(f"    -> 生效门: {'过' if report['gate2'] else '未过'}")
+        g3 = report['outage']
+        print(f"[可用门] 抗干扰后中断率 (BER>{OUTAGE_BER:g}) <= {GATE_OUTAGE:.0%}:")
+        print(f"    抗干扰后 {g3['anti']:.2%} / 无抗干扰基线 {g3['no']:.2%}")
+        print(f"    -> 可用门: {'过' if report['gate3'] else '未过'}")
+        print('-' * W)
+        print(f"总判定: {'过 —— 抗干扰成功' if overall else '未过'}"
+              f" (n={report['n']})")
