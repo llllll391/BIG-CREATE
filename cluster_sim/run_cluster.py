@@ -51,7 +51,11 @@ def main():
     ap.add_argument('--fullscale', type=float, default=3.0, help='ADC 满量程(<=0 关饱和)')
     ap.add_argument('--plot', action='store_true', help='生成拓扑热图/识别率曲线图')
     ap.add_argument('--max_sources', type=int, default=None,
-                    help='每链路最多叠加的干扰源数(覆盖 scheme 默认)')
+                    help='每链路最多叠加的干扰源数(覆盖场景自然结果)')
+    ap.add_argument('--no_allocation', action='store_true',
+                    help='关闭定向波束分配, 回到旧的全连接场景(3源压力测试对照)')
+    ap.add_argument('--sidelobe', type=float, default=None,
+                    help='旁瓣电平 (dB), 默认 -25 (实测标定; 国标 -20 实测不够)')
     args = ap.parse_args()
 
     np.random.seed(args.seed)
@@ -66,13 +70,15 @@ def main():
     model = load_model(args.model)
 
     topo = build_topology(seed=args.seed)
-    links = build_links(topo, seed=args.seed + 1)
+    links = build_links(topo, seed=args.seed + 1,
+                        use_allocation=not args.no_allocation,
+                        sidelobe_db=args.sidelobe)
 
     print(f'方案 = {args.scheme}, 路由 = {args.router}, 时隙 = {args.slots}, '
           f'节点 = {len(topo["nodes"])}, 干扰源 = {len(topo["jammer_types"])}')
 
-    max_sources = (args.max_sources if args.max_sources is not None
-                   else (1 if args.scheme == 'L1' else None))
+    # 源数由场景自然决定 (定向波束下名义 1~2 源、少量 3 源), 不再人为限死单源
+    max_sources = args.max_sources
     metrics = ClusterMetrics()
     node_jsr = {}   # node_idx -> 最强源 JSR (拓扑热图用)
 
