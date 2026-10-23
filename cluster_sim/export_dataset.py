@@ -40,11 +40,24 @@ N_SAMP = 4096
 N_TYPES = 7
 
 SNR_RANGE = (-10.0, 30.0)      # 对齐原数据集
-JSR_RANGE = (-10.0, 20.0)      # 每个源独立采样
+JSR_RANGE = (-10.0, 20.0)      # 主瓣源 JSR 范围（与场景一致）
 
 
-def gen_one_sample(gen, n_sources, rng):
+def gen_one_sample(gen, n_sources, rng, beam=False, gap_range=(20.0, 35.0)):
     """生成一条多源叠加样本。
+
+    Parameters
+    ----------
+    beam : bool
+        False = 旧口径: 每源 JSR 独立均匀采样 → 源间功率差小 (gap 中位 ~3 dB)。
+        True  = **定向波束口径 (10-23 实测定标)**: 模拟"每节点 1 个主瓣源 +
+        其余走旁瓣"的场景 —— 主瓣源 JSR ~ U(−10, 20)，每个旁瓣源的 JSR =
+        主瓣 JSR − gap_i，gap_i ~ U(gap_range)。
+        gap_range 默认 (20, 35) dB，对应场景实测分布
+        （旁瓣 −25 dB + 几何差，gap 中位 28.8 dB，见方案 §2.3）。
+        这样最强源必为主瓣源，训练分布与名义场景一致（训练域匹配）。
+    gap_range : tuple
+        beam 模式下旁瓣源相对主瓣源的功率差范围 (dB)。
 
     Returns
     -------
@@ -57,7 +70,13 @@ def gen_one_sample(gen, n_sources, rng):
 
     # 类型不重复采样（集群里 7 个干扰机各一类）
     types = rng.choice(N_TYPES, size=n_sources, replace=False)
-    jsrs = rng.uniform(*JSR_RANGE, size=n_sources)
+    if beam:
+        # 主瓣源(第 0 个) JSR 均匀; 旁瓣源按 gap 递减 → 最强源必为主瓣源
+        jsr_main = float(rng.uniform(*JSR_RANGE))
+        gaps = rng.uniform(gap_range[0], gap_range[1], size=n_sources - 1)
+        jsrs = np.concatenate([[jsr_main], jsr_main - gaps])
+    else:
+        jsrs = rng.uniform(*JSR_RANGE, size=n_sources)
 
     params = [jammer_params(int(t), float(j), gen.comm_bandwidth, seed=None)
               for t, j in zip(types, jsrs)]
@@ -107,6 +126,13 @@ def main():
     ap.add_argument('--seed', type=int, default=0)
     ap.add_argument('--n_fft', type=int, default=256)
     ap.add_argument('--hop', type=int, default=64)
+    ap.add_argument('--beam', action='store_true',
+                    help='定向波束口径 (10-23 定标): 主瓣源 + 旁瓣源(gap 20~35 dB), '
+                         '与名义场景一致。不加则旧口径(均匀随机 JSR, 作对照/压力数据)')
+    ap.add_argument('--gap_min', type=float, default=20.0,
+                    help='beam 模式: 旁瓣源相对主瓣源的最小功率差 (dB)')
+    ap.add_argument('--gap_max', type=float, default=35.0,
+                    help='beam 模式: 旁瓣源相对主瓣源的最大功率差 (dB)')
     args = ap.parse_args()
 
     rng = np.random.default_rng(args.seed)
@@ -123,7 +149,9 @@ def main():
     with tqdm(total=total, desc='生成多源样本') as pbar:
         for n_sources in (1, 2, 3):
             for _ in range(args.per_tier):
-                rx, ml, dom, info = gen_one_sample(gen, n_sources, rng)
+                rx, ml, dom, info = gen_one_sample(
+                    gen, n_sources, rng, beam=args.beam,
+                    gap_range=(args.gap_min, args.gap_max))
                 with torch.no_grad():
                     spec = transform(torch.from_numpy(rx))
                 specs.append(spec)
