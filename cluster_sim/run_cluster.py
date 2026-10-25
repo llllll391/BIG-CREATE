@@ -56,6 +56,9 @@ def main():
                     help='关闭定向波束分配, 回到旧的全连接场景(3源压力测试对照)')
     ap.add_argument('--sidelobe', type=float, default=None,
                     help='旁瓣电平 (dB), 默认 -25 (实测标定; 国标 -20 实测不够)')
+    ap.add_argument('--fail_report', action='store_true',
+                    help='打印抗干扰后仍中断链路(BER>1e-3)的归因明细: '
+                         '类型/源数/JSR/参数误差/SIR, 定位失败机制')
     args = ap.parse_args()
 
     np.random.seed(args.seed)
@@ -81,6 +84,7 @@ def main():
     max_sources = args.max_sources
     metrics = ClusterMetrics()
     node_jsr = {}   # node_idx -> 最强源 JSR (拓扑热图用)
+    fail_recs = []  # --fail_report 用: 抗干扰后仍中断的链路明细
 
     for slot in range(args.slots):
         for link in links:
@@ -131,6 +135,17 @@ def main():
             metrics.record(type_pred, s['dominant_type'], link['node_idx'],
                            jsr_strong, n_sources,
                            ber_no / total, ber_anti / total, ber_clean / total, sir)
+            if args.fail_report and ber_anti / total > 1e-3:
+                fail_recs.append(dict(
+                    slot=slot, node=link['node_idx'],
+                    true_type=int(s['dominant_type']), pred_type=int(type_pred),
+                    mismatch=int(type_pred != s['dominant_type']),
+                    n_sources=n_sources, jsr=jsr_strong, sir=sir,
+                    ber_no=ber_no / total, ber_anti=ber_anti / total,
+                    cf_err_MHz=abs(cf_use - s['dominant_cf']) / 1e6,
+                    bw_relerr=abs(bw_use - s['dominant_bw']) / max(s['dominant_bw'], 1e3),
+                    sr_relerr=abs(sr_use - s['dominant_sr']) / max(abs(s['dominant_sr']), 1.0),
+                ))
 
     print()
     for k, v in metrics.summary().items():
@@ -144,8 +159,45 @@ def main():
     overall, rep = metrics.gates_report()
     metrics.print_gates(rep, overall)
 
+    if args.fail_report:
+        print_fail_report(fail_recs, len(metrics.ber_anti))
+
     if args.plot:
         plot_figures(topo, node_jsr, metrics)
+
+
+def print_fail_report(fail_recs, n_total):
+    """归因失败链路: 类型错配 / 参数误差 / 残余次强源 / 高 JSR, 哪个占大头。"""
+    if not fail_recs:
+        print('\n没有失败链路, 全部达标。')
+        return
+    n_f = len(fail_recs)
+    names = ['多音', '窄带', '宽带', '扫频', '梳状', '直接转发', '调制转发']
+    mis = sum(r['mismatch'] for r in fail_recs)
+    print(f'\n===== 失败链路归因 (抗干扰后 BER>1e-3: {n_f}/{n_total}) =====')
+    print(f'类型错配: {mis}/{n_f} ({mis / n_f:.0%})  —— 错配以外才是策略/物理问题')
+    by_src = {}
+    for r in fail_recs:
+        by_src[r['n_sources']] = by_src.get(r['n_sources'], 0) + 1
+    print('按源数:', {f'{k}源': f'{v}条' for k, v in sorted(by_src.items())})
+    by_type = {}
+    for r in fail_recs:
+        by_type[r['true_type']] = by_type.get(r['true_type'], 0) + 1
+    print('按真实类型:', {names[k]: f'{v}条' for k, v in sorted(by_type.items())})
+    sir = [r['sir'] for r in fail_recs]
+    print(f'SIR 改善 (失败链路): 中位 {np.median(sir):.1f} dB (达标链路一般 >20 dB)')
+    cf = [r['cf_err_MHz'] for r in fail_recs]
+    print(f'中心频率误差: 中位 {np.median(cf):.2f} MHz (全链路中位约 2 MHz, '
+          f'若明显更大说明参数是死因)')
+    jsr = [r['jsr'] for r in fail_recs]
+    print(f'最强源 JSR: 中位 {np.median(jsr):.1f} dB')
+    print('明细 (前 20 条):')
+    print('  slot node 真类型  预测  错配 源数  JSR   SIR    BER_no   BER_anti  cf_err')
+    for r in fail_recs[:20]:
+        print(f"  {r['slot']:>4} {r['node']:>4}  {names[r['true_type']]:>4}"
+              f"  {names[r['pred_type']]:>4}  {'错' if r['mismatch'] else '对'}"
+              f"  {r['n_sources']}源  {r['jsr']:>5.1f} {r['sir']:>6.1f}"
+              f"  {r['ber_no']:.4f}   {r['ber_anti']:.4f}   {r['cf_err_MHz']:.2f}M")
 
 
 def plot_figures(topo, node_jsr, metrics):
