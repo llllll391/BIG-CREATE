@@ -26,7 +26,8 @@ import argparse
 import numpy as np
 import torch
 import torch.nn as nn
-from torch.utils.data import DataLoader, TensorDataset, random_split
+from torch.utils.data import (DataLoader, TensorDataset, random_split,
+                              WeightedRandomSampler)
 from torch.optim import lr_scheduler
 
 
@@ -444,6 +445,10 @@ def main():
                     help='回归头损失。默认 mse 以复现单源基线; 多源建议 smoothl1 '
                          '(扫频速率数值达 1e11, 平方误差易被异常值主导)。')
     ap.add_argument('--cls_weight', type=float, default=1.0)
+    ap.add_argument('--boost_low', type=float, default=0.0,
+                    help='对 SNR<-5 或 JSR<-5 的训练样本加权倍数减 1。'
+                         '0=关闭(默认, 与原结果一致); 2.0=这些样本被采到的概率x3。'
+                         '只影响训练采样, 测试集不动 (2026-11-08 针对极端两档 <90 个百分点)')
     ap.add_argument('--reg_weight', type=float, default=0.5)
     ap.add_argument('--cf_weight', type=float, default=1.0,
                     help='多任务损失权重。CE→BCE / MSE→SmoothL1 之后旧权重不再适用, '
@@ -489,7 +494,26 @@ def main():
         generator=torch.Generator().manual_seed(args.seed))
     print(f'训练 {n_train} / 验证 {n_val} / 测试 {n_test}')
 
-    train_loader = DataLoader(train_ds, batch_size=args.batch_size, shuffle=True)
+    # 低信噪比/低干信比样本加权 (2026-11-08): 极端两档长期卡在 90% 以下。
+    # 注意这两档样本并不稀缺 (SNR 在 [-10,30] 上均匀, 最低档占 1/8),
+    # 所以逆频率加权无效 —— 问题在"难度"不在"数量"。
+    # 这里直接给 SNR<-5 或 JSR<-5 的样本加权, 属代价敏感训练。
+    # 只改训练采样, 测试集与划分完全不动, 因此指标仍与历史结果可比。
+    if args.boost_low > 0:
+        tr_idx = torch.tensor(train_ds.indices)
+        snr_tr = data['snr'].float()[tr_idx]
+        jsr_tr = data['jsr'].float()[tr_idx]
+        low = (snr_tr < -5) | (jsr_tr < -5)
+        w = torch.ones(len(tr_idx))
+        w[low] = 1.0 + args.boost_low
+        sampler = WeightedRandomSampler(w, num_samples=len(tr_idx), replacement=True)
+        train_loader = DataLoader(train_ds, batch_size=args.batch_size, sampler=sampler)
+        got = low.float().mean().item()
+        want = (w / w.sum()).mul(low.float()).sum().item()
+        print(f'低档加权: 权重={1.0 + args.boost_low:.1f}x, '
+              f'低档样本占训练集 {got:.1%} -> 采样后 {want:.1%}')
+    else:
+        train_loader = DataLoader(train_ds, batch_size=args.batch_size, shuffle=True)
     val_loader = DataLoader(val_ds, batch_size=args.batch_size, shuffle=False)
     test_loader = DataLoader(test_ds, batch_size=args.batch_size, shuffle=False)
 

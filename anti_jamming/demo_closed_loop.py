@@ -64,7 +64,9 @@ def predict(model, transform, x_iq):
     x = torch.from_numpy(np.ascontiguousarray(x_iq)).float()  # (2, N)
     with torch.no_grad():
         spec = transform(x).unsqueeze(0)                       # (1, 2, F, T)
-        out = model(spec)
+        # 支持模型放在 GPU 上 (2026-11-08): 此前写死 CPU, 模型搬 GPU 会 device 不匹配
+        dev = next(model.parameters()).device
+        out = model(spec.to(dev))
 
     type_pred = int(out['class_logits'].argmax(1).item())
     center_freq = float(out['center_freq'][0].item())          # 物理 Hz (soft-argmax)

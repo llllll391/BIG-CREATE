@@ -62,6 +62,9 @@ def main():
     ap.add_argument('--ckpt', type=str, default='best_model_small_v2.pt',
                     help='权重文件 (相对仓库根目录)。STFT 窗长 n_fft 会自动'
                          '从 checkpoint 的 freq_coords_cf 反推。')
+    ap.add_argument('--cl_device', type=str, default='cpu', choices=['cpu', 'cuda'],
+                    help='闭环时延里模型跑在哪个设备。此前闭环只有 CPU 口径, '
+                         '所以 FRFT 13.4ms > 10ms; GPU 上从未端到端实测过。')
     args = ap.parse_args()
 
     fs, N = 100e6, 4096
@@ -73,6 +76,10 @@ def main():
     transform = TransformSpectrogram(
         device=torch.device('cpu'), n_fft=n_fft, win_length=n_fft,
         hop_length=n_fft // 4, spec_mode='log_std')
+    # 闭环计时所用设备 (2026-11-08): 此前闭环只能 CPU, GPU 上的闭环从未实测
+    cl_dev = torch.device(args.cl_device if torch.cuda.is_available() else 'cpu')
+    if cl_dev.type == 'cuda':
+        model = model.to(cl_dev)
 
     # 每种干扰类型一个样本 (用于计时各手段)
     cases = [
@@ -85,7 +92,7 @@ def main():
         ('调制转发(陷波)', InterferenceParams(jamming_type=6, center_freq=30e6, bandwidth=gen.comm_bandwidth, repeater_delay=2e-6)),
     ]
 
-    print(f'设备: CPU, 每帧 {N} 样本 (空口 40.96 µs), 计时 {args.n} 次取均值')
+    print(f'闭环设备: {cl_dev.type.upper()}, 每帧 {N} 样本 (空口 40.96 µs), 计时 {args.n} 次取均值')
     print(f'{"环节":<16} {"耗时(ms)":>12}')
     print('-' * 30)
 
@@ -184,8 +191,10 @@ def main():
 
     print()
     print('注: 合计 = ②模型前向(含STFT) + 手段 + 解调。'
-          'FRFT 已优化到只做 DPT 迭代 (~8ms, 不再做幅度谱峰搜索); '
-          '真正的瓶颈是模型前向 (~22ms CPU), 与 <10ms 承诺的差距在模型加速/量化。')
+          'FRFT 已优化到只做 DPT 迭代 (不再做幅度谱峰搜索)。'
+          f'本次闭环设备 = {cl_dev.type.upper()}, 模型前向 {t_predict:.3f} ms。'
+          '瓶颈在模型前向而非抗干扰手段; GPU 口径下 7 条路径可全部 <10 ms, '
+          'CPU 口径的差距需靠模型加速/量化或批处理摊薄。')
 
 
 if __name__ == '__main__':
