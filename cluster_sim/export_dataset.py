@@ -43,7 +43,8 @@ SNR_RANGE = (-10.0, 30.0)      # 对齐原数据集
 JSR_RANGE = (-10.0, 20.0)      # 主瓣源 JSR 范围（与场景一致）
 
 
-def gen_one_sample(gen, n_sources, rng, beam=False, gap_range=(20.0, 35.0)):
+def gen_one_sample(gen, n_sources, rng, beam=False, gap_range=(20.0, 35.0),
+                   recipe='v1'):
     """生成一条多源叠加样本。
 
     Parameters
@@ -78,7 +79,11 @@ def gen_one_sample(gen, n_sources, rng, beam=False, gap_range=(20.0, 35.0)):
     else:
         jsrs = rng.uniform(*JSR_RANGE, size=n_sources)
 
-    params = [jammer_params(int(t), float(j), gen.comm_bandwidth, seed=None)
+    # 每源参数用派生 seed 生成: jammer_params 内部是 default_rng(seed),
+    # 传 None 会走操作系统熵 → 完全绕开全局种子, 数据不可复现。
+    params = [jammer_params(int(t), float(j), gen.comm_bandwidth,
+                            seed=int(rng.integers(0, 2 ** 31 - 1)),
+                            recipe=recipe)
               for t, j in zip(types, jsrs)]
 
     jam_total = np.zeros(len(comm), dtype=np.complex128)
@@ -125,7 +130,9 @@ def main():
                     help='每个源数档(1/2/3源)各生成多少条')
     ap.add_argument('--seed', type=int, default=0)
     ap.add_argument('--n_fft', type=int, default=256)
-    ap.add_argument('--hop', type=int, default=64)
+    ap.add_argument('--hop', type=int, default=0,
+                    help='STFT 帧移。0 = 按 n_fft//4 自动取 (256→64, 512→128)，'
+                         '与推理端 run_cluster/measure_latency 的口径一致')
     ap.add_argument('--beam', action='store_true',
                     help='定向波束口径 (10-23 定标): 主瓣源 + 旁瓣源(gap 20~35 dB), '
                          '与名义场景一致。不加则旧口径(均匀随机 JSR, 作对照/压力数据)')
@@ -133,13 +140,27 @@ def main():
                     help='beam 模式: 旁瓣源相对主瓣源的最小功率差 (dB)')
     ap.add_argument('--gap_max', type=float, default=35.0,
                     help='beam 模式: 旁瓣源相对主瓣源的最大功率差 (dB)')
+    ap.add_argument('--recipe', choices=['v1', 'v2', 'v3'], default='v1',
+                    help='v1 = 原配方 (默认, 与冻结测试集一致); '
+                         'v2 = 多音增强 (音数 2~12 + 最小音间距 1.2 MHz), '
+                         '已证伪: 音数超过梳状齿数上限会吞掉梳状; '
+                         'v3 = 修正版 (最小音间距 1.2 MHz, 但音数锁 2~7) '
+                         '(2026-11-08)')
     args = ap.parse_args()
 
+    # 2026-11-08: 波形级随机 (音位置/相位/OFDM 比特) 走全局 np.random,
+    # 此前从未播种 → 同一个 --seed 重建出的数据集参数分布相同但波形全不同。
+    # 这里补上播种, 使**新生成**的数据集可逐比特复现。
+    # (注意: 已有的 multi_specs_beam.pt 是未播种时生成的, 无法复现, 只能当冻结集保留)
+    np.random.seed(args.seed)
+
     rng = np.random.default_rng(args.seed)
+    hop = args.hop if args.hop > 0 else args.n_fft // 4
     gen = InterferenceGenerator(sample_rate=FS, signal_length=N_SAMP)
     transform = TransformSpectrogram(
         device=torch.device('cpu'), n_fft=args.n_fft, win_length=args.n_fft,
-        hop_length=args.hop, spec_mode='log_std')
+        hop_length=hop, spec_mode='log_std')
+    print(f'STFT: n_fft={args.n_fft}, hop={hop}')
 
     specs, mlabels = [], []
     d_type, d_bw, d_cf, d_sr, d_jsr = [], [], [], [], []
@@ -151,7 +172,8 @@ def main():
             for _ in range(args.per_tier):
                 rx, ml, dom, info = gen_one_sample(
                     gen, n_sources, rng, beam=args.beam,
-                    gap_range=(args.gap_min, args.gap_max))
+                    gap_range=(args.gap_min, args.gap_max),
+                    recipe=args.recipe)
                 with torch.no_grad():
                     spec = transform(torch.from_numpy(rx))
                 specs.append(spec)

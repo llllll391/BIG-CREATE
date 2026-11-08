@@ -39,10 +39,19 @@ JAMMING_NAMES = ['多音', '窄带', '宽带', '扫频', '梳状', '直接转发
 
 
 def load_model(path='best_model_small_v2.pt'):
-    """加载 v2 模型权重 (回归归一化参数已存在 checkpoint 里)"""
-    model = create_se_cnn('small')
+    """加载 v2 模型权重 (回归归一化参数已存在 checkpoint 里)
+
+    2026-11-08: checkpoint 里 freq_coords_cf 的长度 = n_fft // 2**cf_n_pools,
+    cf_n_pools=3, 所以可由它反推训练时用的 n_fft。这样换 STFT 窗长后
+    不用加命令行参数, 调用方拿 model.cf_n_fft 去构造 TransformSpectrogram 即可。
+    """
     state = torch.load(path, map_location='cpu', weights_only=True)
+    n_fft = 256
+    if 'freq_coords_cf' in state:
+        n_fft = int(state['freq_coords_cf'].numel()) * (2 ** 3)
+    model = create_se_cnn('small', n_fft=n_fft)
     model.load_state_dict(state)
+    model.cf_n_fft = n_fft          # 供调用方构造同参数的 STFT
     model.eval()
     return model
 

@@ -217,12 +217,13 @@ class SECNN(nn.Module):
         return sum(p.numel() for p in self.parameters())
 
 
-def create_se_cnn(variant='small', num_classes=7, input_channels=2, use_sam=False):
+def create_se_cnn(variant='small', num_classes=7, input_channels=2, use_sam=False,
+                  n_fft=256):
     configs = {'tiny': 16, 'small': 32, 'medium': 64, 'large': 128}
     if variant not in configs:
         raise ValueError('Unknown variant: ' + variant)
     return SECNN(num_classes=num_classes, input_channels=input_channels,
-                 base_channels=configs[variant], use_sam=use_sam)
+                 base_channels=configs[variant], use_sam=use_sam, n_fft=n_fft)
 
 
 def count_flops(model, input_shape=(1, 2, 256, 61), device=None):
@@ -492,12 +493,16 @@ def main():
     val_loader = DataLoader(val_ds, batch_size=args.batch_size, shuffle=False)
     test_loader = DataLoader(test_ds, batch_size=args.batch_size, shuffle=False)
 
-    model = create_se_cnn(variant=args.model, use_sam=args.sam).to(device)
+    # n_fft 从数据频率轴长度推断 (2026-11-08: 支持 256/512 两种 STFT 窗长)
+    n_fft_in = int(spec.shape[2])
+    model = create_se_cnn(variant=args.model, use_sam=args.sam, n_fft=n_fft_in).to(device)
     n_params = model.get_num_params()
-    n_macs = count_flops(model, device=device)
+    n_macs = count_flops(model, device=device,
+                         input_shape=(1, spec.shape[1], spec.shape[2], spec.shape[3]))
     print(f'模型 {args.model}: {n_params:,} 个参数, '
           f'{n_macs / 1e6:.1f} MMACs ({n_macs / 1e9:.2f} GMACs)'
-          f'{" [+ 空间注意力 SAM]" if args.sam else ""}')
+          f'{" [+ 空间注意力 SAM]" if args.sam else ""}'
+          f' | STFT n_fft={n_fft_in}')
 
     # 冻结骨干 (抗过拟合): 只保留三个任务头可训练
     if args.freeze_backbone:
@@ -512,10 +517,19 @@ def main():
     # 迁移初始化: 用 --resume 权重加载共享层 (backbone/分类头/带宽扫频头)
     if args.resume and os.path.exists(args.resume):
         ckpt = torch.load(args.resume, map_location='cpu', weights_only=True)
+        # 形状不匹配的层先剔除 (例如换 n_fft 后 freq_coords_cf 长度变化),
+        # 否则 strict=False 也会因为 size mismatch 直接抛错。
+        own = model.state_dict()
+        dropped = [k for k, v in ckpt.items()
+                   if k in own and own[k].shape != v.shape]
+        if dropped:
+            ckpt = {k: v for k, v in ckpt.items() if k not in dropped}
         missing, unexpected = model.load_state_dict(ckpt, strict=False)
         n_loaded = len(ckpt) - len(unexpected)
         print(f'迁移初始化: 从 {args.resume} 加载 {n_loaded} 个共享层, '
               f'新增随机初始化 {len(missing)} 个 (中心频率分类头)')
+        if dropped:
+            print(f'  跳过形状不匹配的层 {len(dropped)} 个 (STFT 窗长变更): {dropped}')
     else:
         print('未找到 resume 权重, 从头训练')
 

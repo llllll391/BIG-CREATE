@@ -154,10 +154,11 @@ def main():
 
     fs = 100e6
     gen = InterferenceGenerator(sample_rate=fs, signal_length=4096)
-    transform = TransformSpectrogram(
-        device=torch.device('cpu'), n_fft=256, win_length=256,
-        hop_length=64, spec_mode='log_std')
     model = load_model()
+    n_fft = getattr(model, 'cf_n_fft', 256)
+    transform = TransformSpectrogram(
+        device=torch.device('cpu'), n_fft=n_fft, win_length=n_fft,
+        hop_length=n_fft // 4, spec_mode='log_std')
 
     cases = build_cases(gen)
     print(f'增益曲线: 7 类 x {len(jsrs)} 个 JSR 点 x {args.trials} MC, '

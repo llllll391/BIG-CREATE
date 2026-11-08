@@ -39,7 +39,7 @@ from data_generation.interference_generator import (
 from anti_jamming.notch_filter import frequency_notch
 from anti_jamming.ics_canceller import repeater_mitigate
 from anti_jamming.frft_mitigate import frft_mitigate
-from anti_jamming.demo_closed_loop import predict
+from anti_jamming.demo_closed_loop import predict, load_model
 
 
 def timeit(fn, n=200):
@@ -59,19 +59,20 @@ def main():
                     help='批处理计时所用设备')
     ap.add_argument('--batch', type=int, default=1,
                     help='批处理 batch 大小 (配合 --device cuda 使用)')
+    ap.add_argument('--ckpt', type=str, default='best_model_small_v2.pt',
+                    help='权重文件 (相对仓库根目录)。STFT 窗长 n_fft 会自动'
+                         '从 checkpoint 的 freq_coords_cf 反推。')
     args = ap.parse_args()
 
     fs, N = 100e6, 4096
     gen = InterferenceGenerator(sample_rate=fs, signal_length=N)
+    _root = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+    ckpt_path = args.ckpt if os.path.isabs(args.ckpt) else os.path.join(_root, args.ckpt)
+    model = load_model(ckpt_path)
+    n_fft = getattr(model, 'cf_n_fft', 256)
     transform = TransformSpectrogram(
-        device=torch.device('cpu'), n_fft=256, win_length=256,
-        hop_length=64, spec_mode='log_std')
-    model = create_se_cnn('small')
-    model.load_state_dict(torch.load(
-        os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))),
-                     'best_model_small_v2.pt'),
-        map_location='cpu', weights_only=True))
-    model.eval()
+        device=torch.device('cpu'), n_fft=n_fft, win_length=n_fft,
+        hop_length=n_fft // 4, spec_mode='log_std')
 
     # 每种干扰类型一个样本 (用于计时各手段)
     cases = [
@@ -105,10 +106,8 @@ def main():
             print('!! 未检测到 CUDA, 批处理计时退回 CPU')
             dev = torch.device('cpu')
         root = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
-        m2 = create_se_cnn('small').to(dev)
-        m2.load_state_dict(torch.load(
-            os.path.join(root, 'best_model_small_v2.pt'),
-            map_location='cpu', weights_only=True))
+        m2 = create_se_cnn('small', n_fft=n_fft).to(dev)
+        m2.load_state_dict(torch.load(ckpt_path, map_location='cpu', weights_only=True))
         m2.eval()
         B = max(1, args.batch)
         xb = torch.stack([

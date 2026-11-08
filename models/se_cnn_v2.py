@@ -181,6 +181,7 @@ def create_se_cnn(
     variant: str = 'small',
     num_classes: int = 7,
     input_channels: int = 2,
+    n_fft: int = 256,
 ) -> SECNN:
     configs = {
         'tiny': {'base_channels': 16},
@@ -195,4 +196,5 @@ def create_se_cnn(
         num_classes=num_classes,
         input_channels=input_channels,
         base_channels=cfg['base_channels'],
+        n_fft=n_fft,
     )

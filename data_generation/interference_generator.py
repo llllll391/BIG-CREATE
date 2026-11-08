@@ -36,6 +36,7 @@ class InterferenceParams:
     # === 类型特定参数 ===
     num_tones: int = 3                   # 多音: 音调数量
     tone_spacing: float = 1e6            # 多音/梳状: 音调间隔 (Hz)
+    min_tone_sep: float = 0.0           # 多音 v2 配方: 相邻音最小间距 (Hz), 0 = 原行为
     comb_teeth: int = 5                  # 梳状谱: 梳齿数量
     repeater_delay: float = 1e-6         # 转发: 延迟 (s)
     duty_cycle: float = 1.0              # 占空比 (0~1)
@@ -242,15 +243,45 @@ class InterferenceGenerator:
         num_tones = params.num_tones
         bandwidth = params.bandwidth
 
+        # v2 配方 (2026-11-08): 保证相邻音可分辨, 消除"多音挤进 1~2 个 STFT bin
+        # 退化成窄带"的物理歧义。带宽装不下 (n-1)*min_sep 时回退原行为
+        # (保留小带宽覆盖, 与冻结测试集分布一致)。
+        fs = self._place_tones(num_tones, f_center, bandwidth,
+                               getattr(params, 'min_tone_sep', 0.0))
+
         jamming = np.zeros(self.signal_length, dtype=np.complex64)
-        for _ in range(num_tones):
-            # 频点在干扰带宽内随机分布 (不要求等间隔)
-            f_k = f_center + np.random.uniform(-bandwidth / 2, bandwidth / 2)
+        for f_k in fs:
             phase = np.random.uniform(0, 2 * np.pi)
             jamming += np.exp(1j * (2 * np.pi * f_k * self.t + phase))
 
         jamming = self._scale_to_jsr(jamming, comm_signal, params.jsr_db)
         return jamming
+
+    @staticmethod
+    def _place_tones(n, f_center, bandwidth, min_sep):
+        """在 [f_c - bw/2, f_c + bw/2] 内放 n 个频点。
+
+        min_sep <= 0 或带宽装不下时: 无约束随机 (v1 原行为)。
+        否则先做 50 次拒绝采样; 失败则退化为"等距网格 + 抖动", 保证满足间距。
+        """
+        if min_sep <= 0 or n < 2 or bandwidth < (n - 1) * min_sep:
+            return [f_center + np.random.uniform(-bandwidth / 2, bandwidth / 2)
+                    for _ in range(n)]
+        half = bandwidth / 2
+        for _ in range(50):
+            fs = np.sort(f_center + np.random.uniform(-half, half, size=n))
+            if np.all(np.diff(fs) >= min_sep):
+                return list(fs)
+        # 回退: 等距铺满整个带宽 (间距 = bw/(n-1) >= min_sep),
+        # 内部点加受限抖动, 抖动幅度取 slack/2 保证新间距仍 >= min_sep
+        base = np.linspace(f_center - half, f_center + half, n)
+        slack = bandwidth / (n - 1) - min_sep
+        if slack > 1e-9:
+            jit = np.random.uniform(-slack / 2, slack / 2, size=n)
+            jit[0] = 0.0
+            jit[-1] = 0.0
+            base = base + jit
+        return list(base)
 
     def generate_narrowband(self, comm_signal: np.ndarray,
                             params: InterferenceParams) -> np.ndarray:

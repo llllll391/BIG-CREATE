@@ -30,8 +30,12 @@ _RANGES = {
     6: dict(cf=(15e6, 40e6), delay=(0.5e-6, 10e-6)),    # 搬频 ±, bw=comm_bw
 }
 
+# v2 多音配方的最小音间距 (2026-11-08): ~3 个 STFT bin (0.39 MHz/bin),
+# 消除"7 条线挤进 1~2 个 bin 退化成窄带"的物理歧义。
+MIN_TONE_SEP = 1.2e6
 
-def jammer_params(jamming_type, jsr_db, comm_bw, seed=None):
+
+def jammer_params(jamming_type, jsr_db, comm_bw, seed=None, recipe='v1'):
     """按数据集参数范围随机采样, 为指定类型构造 InterferenceParams。
 
     Parameters
@@ -39,16 +43,44 @@ def jammer_params(jamming_type, jsr_db, comm_bw, seed=None):
     jamming_type : int (0~6)
     jsr_db : float, 该源在此链路的干信比 (dB)
     comm_bw : float, 通信带宽 (Hz), 转发类带宽取此值
+    recipe : str, 'v1' = 原配方 (默认, 与冻结测试集完全一致);
+             'v2' = 2026-11-08 多音增强配方 —— 音数扩到 2~12 并施加
+             最小音间距约束 (已证伪, 见 v3);
+             'v3' = 2026-11-08 修正配方 —— 最小音间距 1.2 MHz, 但音数
+             仍锁 v1 的 2~7, 避免与梳状 (3~9 齿) 在音数上撞车。
+             其余六类三种配方完全一致。
     """
     rng = np.random.default_rng(seed)
     t = int(jamming_type)
     R = _RANGES[t]
 
     if t == 0:
+        bw0 = rng.uniform(*R['bw'])
+        if recipe in ('v2', 'v3'):
+            # 音数上限随带宽自适应: 保证 (n-1)*MIN_TONE_SEP 能装进带宽。
+            # 小带宽自动退回少量音 (与冻结测试集的小带宽覆盖一致),
+            # 大带宽才能抽到"清晰"多音。
+            cap = max(2, int(bw0 / MIN_TONE_SEP) + 1)
+            # v3 关键修正 (2026-11-08): 音数上限仍锁在 v1 的 2~7。
+            # v2 把上限放到 12, 超过了梳状的齿数上限 9 (comb_teeth=(3,10)),
+            # 模型于是学到"线多=多音", 把 8~9 齿的梳状整片吸进多音
+            # (实测 梳状 0.7362, 其中 69/306 误判为多音)。锁回 2~7 后
+            # 音数不再能单靠计数区分, 必须依赖间距的规则性 —— 这才是
+            # 多音 (随机不等间距) 与梳状 (严格等间距) 的物理差别。
+            hi = 13 if recipe == 'v2' else R['num_tones'][1]
+            n = int(rng.integers(2, min(hi, cap + 1)))
+            # 带宽装不下 1.2 MHz 间距时按比例收窄, 而不是退回无约束随机:
+            # 后者会让两音落得比 1 个 STFT bin 还近, 又变回窄带。
+            # 乘 0.9 留一点余量, 保证 (n-1)*sep 一定 < bw, 永不触发兜底分支。
+            sep = min(MIN_TONE_SEP, 0.9 * bw0 / (n - 1)) if n > 1 else 0.0
+        else:
+            n = int(rng.integers(*R['num_tones']))
+            sep = 0.0
         p = InterferenceParams(jamming_type=0, center_freq=rng.uniform(*R['cf']),
-                               bandwidth=rng.uniform(*R['bw']),
-                               num_tones=int(rng.integers(*R['num_tones'])),
+                               bandwidth=bw0,
+                               num_tones=n,
                                tone_spacing=rng.uniform(*R['tone_spacing']),
+                               min_tone_sep=sep,
                                jsr_db=jsr_db)
     elif t == 1:
         p = InterferenceParams(jamming_type=1, center_freq=rng.uniform(*R['cf']),

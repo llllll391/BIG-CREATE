@@ -31,3 +31,6 @@ env/
 .DS_Store
 Thumbs.db
 ~$*.docx
+
+# 临时补丁包 (代码补丁走 git，tar 包只是上传中转)
+*.tar.gz

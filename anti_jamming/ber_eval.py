@@ -169,11 +169,12 @@ def main():
     fs = 100e6
     n = 4096
     gen = InterferenceGenerator(sample_rate=fs, signal_length=n)
-    transform = TransformSpectrogram(
-        device=torch.device('cpu'), n_fft=256, win_length=256,
-        hop_length=64, spec_mode='log_std')
     model = load_model()
-    print(f'模型: best_model_small_v2.pt (v2 中心频率频点分类版)')
+    n_fft = getattr(model, 'cf_n_fft', 256)
+    transform = TransformSpectrogram(
+        device=torch.device('cpu'), n_fft=n_fft, win_length=n_fft,
+        hop_length=n_fft // 4, spec_mode='log_std')
+    print(f'模型: best_model_small_v2.pt (n_fft={n_fft})')
 
     cases = [
         ('多音',   InterferenceParams(jamming_type=0, center_freq=20e6,  bandwidth=10e6, num_tones=5)),

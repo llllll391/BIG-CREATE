@@ -67,10 +67,12 @@ def main():
     fs, N = 100e6, 4096
     gen = InterferenceGenerator(sample_rate=fs, signal_length=N)
     t = gen.t
-    transform = TransformSpectrogram(
-        device=torch.device('cpu'), n_fft=256, win_length=256,
-        hop_length=64, spec_mode='log_std')
     model = load_model(args.model)
+    # STFT 参数跟随权重训练时的窗长 (由 load_model 从 checkpoint 反推)
+    n_fft = getattr(model, 'cf_n_fft', 256)
+    transform = TransformSpectrogram(
+        device=torch.device('cpu'), n_fft=n_fft, win_length=n_fft,
+        hop_length=n_fft // 4, spec_mode='log_std')
 
     topo = build_topology(seed=args.seed)
     links = build_links(topo, seed=args.seed + 1,
